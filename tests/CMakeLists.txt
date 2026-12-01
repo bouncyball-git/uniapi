@@ -224,3 +224,30 @@ if(UNIX AND NOT APPLE)
     add_test(NAME modal COMMAND uniapi_modal_test)
     set_tests_properties(modal PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE SKIP_RETURN_CODE 3)
 endif()
+
+# The underlay test: Window::setUnderlay against a real web view, checked by the window's pixels
+# (the layer where the page is transparent, the page where it is opaque, the background once it is
+# taken away; resizes; a further window). Its platform part: a layer of one colour, and the window
+# read back (Windows: PrintWindow; macOS: CGWindowListCreateImage; Linux can't read the screen:
+# those checks are reported as not checked).
+add_executable(uniapi_underlay_test underlay/main.cpp)
+if(WIN32)
+    target_sources(uniapi_underlay_test PRIVATE underlay/surface_windows.cpp)
+    target_link_libraries(uniapi_underlay_test PRIVATE d3d11 dxgi)
+elseif(APPLE)
+    target_sources(uniapi_underlay_test PRIVATE underlay/surface_macos.mm)
+    set_source_files_properties(underlay/surface_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(uniapi_underlay_test PRIVATE "-framework Cocoa" "-framework QuartzCore")
+else()
+    target_sources(uniapi_underlay_test PRIVATE underlay/surface_linux.cpp)
+    target_link_libraries(uniapi_underlay_test PRIVATE ${uniapi_webkit})
+    if(uniapi_gtk_define)
+        target_compile_definitions(uniapi_underlay_test PRIVATE ${uniapi_gtk_define})
+    endif()
+endif()
+target_link_libraries(uniapi_underlay_test PRIVATE uniapi)
+uniapi_icon(uniapi_underlay_test)
+set_target_properties(uniapi_underlay_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+target_compile_features(uniapi_underlay_test PRIVATE cxx_std_20)  # its flow is a coroutine
+uniapi_embed(uniapi_underlay_test underlay_test_web "${CMAKE_CURRENT_SOURCE_DIR}/underlay/web")
+add_test(NAME underlay COMMAND uniapi_underlay_test --exit)

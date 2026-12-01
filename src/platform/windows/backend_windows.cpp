@@ -12,7 +12,9 @@
 #include "core/backend.hpp"
 
 #include <windows.h>
+#include <dcomp.h>
 #include <dwmapi.h>
+#include <dxgi1_2.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
@@ -575,6 +577,33 @@ public:
         return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     }
 
+    // The program's swapchain under the page (Window::setUnderlay): the content of a
+    // DirectComposition visual, the root of a target made with topmost FALSE, which the system
+    // draws behind the window's child windows: under the WebView2 (itself a child window), whose
+    // default background is transparent meanwhile, and over the window's own background.
+    bool SetUnderlay(void* native) override {
+        if (!native) {
+            if (!underlay_) return true;
+            underlay_.Reset();
+            if (underlayTarget_) {
+                underlayTarget_->SetRoot(nullptr);
+                underlayVisual_.Reset();
+                underlayDevice_->Commit();
+            }
+            ApplyBackground();
+            return true;
+        }
+        ComPtr<IDXGISwapChain1> swapChain;
+        if (FAILED(static_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&swapChain)))) return false;
+        underlay_ = swapChain;
+        if (!window_) return true;  // set when the window is made (Create)
+        if (!AttachUnderlay()) {
+            underlay_.Reset();
+            return false;
+        }
+        return true;
+    }
+
     // Each monitor's whole area at its own scale, the one most of the window is on marked
     // current (none before the window exists).
     std::vector<Screen> Screens() const override {
@@ -784,6 +813,18 @@ private:
     bool revealed_ = false;  // uncloaked (Reveal)
     ComPtr<ICoreWebView2> webview_;
     ComPtr<ICoreWebView2_17> webview17_;
+    // The underlay (SetUnderlay): the program's swapchain, and the DirectComposition objects
+    // that show it, made on first use.
+    ComPtr<IDXGISwapChain1> underlay_;
+    ComPtr<IDCompositionDesktopDevice> underlayDevice_;
+    ComPtr<IDCompositionTarget> underlayTarget_;
+    ComPtr<IDCompositionVisual2> underlayVisual_;
+    bool AttachUnderlay();
+    void ReportUnderlaySize();
+    void ReleaseUnderlay();
+    // The web view's default background: transparent while an underlay is set, else
+    // AppOptions::backgroundColor (white without one).
+    void ApplyBackground();
 };
 
 class WindowsBackend final : public Backend {
@@ -1009,6 +1050,7 @@ public:
     Bounds NormalBounds() const override { return main_->NormalBounds(); }
     bool SetAlwaysOnTop(bool on) override { return main_->SetAlwaysOnTop(on); }
     bool IsAlwaysOnTop() const override { return main_->IsAlwaysOnTop(); }
+    bool SetUnderlay(void* native) override { return main_->SetUnderlay(native); }
     std::vector<Screen> Screens() const override { return main_->Screens(); }
     std::vector<Rect> ScreenAreas() const override { return WebWindow::ScreenAreas(); }
     // The WebView2 runtime the environment started with; no version before it has.
@@ -1442,6 +1484,58 @@ WebWindow::~WebWindow() {
     if (smallIcon_) DestroyIcon(smallIcon_);
 }
 
+void WebWindow::ApplyBackground() {
+    ComPtr<ICoreWebView2Controller2> controller2;
+    if (!controller_ || FAILED(controller_.As(&controller2))) return;  // (set when it's made)
+    COREWEBVIEW2_COLOR color = {255, 255, 255, 255};  // A, R, G, B: WebView2's own white
+    if (underlay_) {
+        color = {0, 0, 0, 0};
+    } else if (const int rgb = setup_.background; rgb >= 0) {
+        color.R = BYTE((rgb >> 16) & 0xff);
+        color.G = BYTE((rgb >> 8) & 0xff);
+        color.B = BYTE(rgb & 0xff);
+    }
+    controller2->put_DefaultBackgroundColor(color);
+}
+
+// Shows underlay_ (made by the program for composition) under the web view.
+bool WebWindow::AttachUnderlay() {
+    HWND window = window_;
+    if (!window || !underlay_) return false;
+    if (!underlayDevice_) {
+        // No rendering device of its own: the swapchain brings its content.
+        if (FAILED(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&underlayDevice_)))) return false;
+    }
+    if (!underlayTarget_ && FAILED(underlayDevice_->CreateTargetForHwnd(window, FALSE, &underlayTarget_))) {
+        return false;
+    }
+    ComPtr<IDCompositionVisual2> visual;
+    if (FAILED(underlayDevice_->CreateVisual(&visual)) || FAILED(visual->SetContent(underlay_.Get())) ||
+        FAILED(underlayTarget_->SetRoot(visual.Get())) || FAILED(underlayDevice_->Commit())) {
+        return false;
+    }
+    underlayVisual_ = visual;
+    ApplyBackground();
+    ReportUnderlaySize();
+    return true;
+}
+
+void WebWindow::ReportUnderlaySize() {
+    HWND window = window_;
+    if (!underlay_ || !window || silent_ || !events_.onUnderlayResized) return;
+    RECT client;
+    GetClientRect(window, &client);
+    if (client.right <= 0 || client.bottom <= 0) return;  // minimised: nothing to draw
+    events_.onUnderlayResized(int(client.right), int(client.bottom));
+}
+
+// The DirectComposition objects go with the window (their target belongs to its handle).
+void WebWindow::ReleaseUnderlay() {
+    underlayVisual_.Reset();
+    underlayTarget_.Reset();
+    underlayDevice_.Reset();
+}
+
 bool WebWindow::Create(HWND owner) {
     // width/height are the page's area; the window adds its title bar and borders.
     const UINT dpi = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
@@ -1470,6 +1564,7 @@ bool WebWindow::Create(HWND owner) {
     window_ = window;
     owner_ = owner;
     if (setup_.main) backend_.SetMainHandle(window);
+    if (underlay_ && !AttachUnderlay()) underlay_.Reset();  // setUnderlay before the window existed
     ApplyIcon();
     ApplyTitleBar();  // before it shows: no light title bar flashing first
     // Shown but cloaked: invisible on screen (no empty or white window flashing) while the
@@ -1551,18 +1646,8 @@ HRESULT WebWindow::OnControllerCreated(HRESULT result, ICoreWebView2Controller* 
     }
     webview_.As(&webview17_);
     // AppOptions::backgroundColor: what the web view shows through a page with no background,
-    // and before a page is there.
-    if (const int rgb = setup_.background; rgb >= 0) {
-        ComPtr<ICoreWebView2Controller2> controller2;
-        if (SUCCEEDED(controller_.As(&controller2))) {
-            COREWEBVIEW2_COLOR color;
-            color.A = 255;
-            color.R = BYTE((rgb >> 16) & 0xff);
-            color.G = BYTE((rgb >> 8) & 0xff);
-            color.B = BYTE(rgb & 0xff);
-            controller2->put_DefaultBackgroundColor(color);
-        }
-    }
+    // and before a page is there (transparent while an underlay is set).
+    if (setup_.background >= 0 || underlay_) ApplyBackground();
     // AppOptions::devTools: off (the default), no F12 and no "Inspect" in the page's menu.
     ComPtr<ICoreWebView2Settings> settings;
     if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) settings->put_AreDevToolsEnabled(setup_.devTools);
@@ -1807,6 +1892,7 @@ LRESULT WebWindow::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARA
             controller_->put_Bounds(bounds);
         }
         TrackNormal();
+        ReportUnderlaySize();
         if (events_.onPlacementChanged) events_.onPlacementChanged();
         return 0;
     case WM_MOVE:
@@ -1840,6 +1926,7 @@ LRESULT WebWindow::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARA
         controller_.Reset();
         webview17_.Reset();
         webview_.Reset();
+        ReleaseUnderlay();
         if (setup_.main) backend_.RemoveNoticeIcon();  // it belongs to this window: before its handle goes
         window_ = nullptr;
         if (setup_.main) {

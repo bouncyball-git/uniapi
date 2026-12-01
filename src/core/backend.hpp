@@ -65,6 +65,9 @@ struct BackendEvents {
     std::function<void(const std::vector<std::string>& paths, int x, int y)> onFileDrop;
     // The window moved, was resized, minimised, maximised or restored (often, while dragged).
     std::function<void()> onPlacementChanged;
+    // While an underlay is set (SetUnderlay): the page area in physical pixels, at once and at
+    // each change.
+    std::function<void(int width, int height)> onUnderlayResized;
     // A notification (Backend::Notify) was clicked: its id. The main window's events only.
     std::function<void(const std::string& id)> onNotificationClicked;
     // The system asked the app to open files (macOS: the Finder, the Dock; App::onOpenFiles).
@@ -160,6 +163,13 @@ public:
     virtual Bounds NormalBounds() const = 0;       // what restoring gives (maximised: the size before)
     virtual bool SetAlwaysOnTop(bool on) = 0;      // false where the platform can't (GTK 4, Wayland)
     virtual bool IsAlwaysOnTop() const = 0;
+    // The program's native layer under the page (Window::setUnderlay); nullptr removes it. Kept
+    // and set once the window exists. False for an object the platform doesn't take, or a
+    // platform without it.
+    virtual bool SetUnderlay(void* native) {
+        (void)native;
+        return false;
+    }
     // The desktop's screens, the one this window is on marked current (none before it exists);
     // empty where the platform can't say yet (GTK before Run()).
     virtual std::vector<Screen> Screens() const = 0;
@@ -203,6 +213,10 @@ public:
     virtual Bounds NormalBounds() const = 0;
     virtual bool SetAlwaysOnTop(bool on) = 0;
     virtual bool IsAlwaysOnTop() const = 0;
+    virtual bool SetUnderlay(void* native) {  // the main window's, as BackendWindow's
+        (void)native;
+        return false;
+    }
     virtual std::vector<Screen> Screens() const = 0;  // the main window's, as BackendWindow's
     // The screens' work areas (without menu bar, Dock, taskbar); empty where windows can't be
     // placed (Wayland, GTK 4) and, on Linux, before Run() (no display yet).

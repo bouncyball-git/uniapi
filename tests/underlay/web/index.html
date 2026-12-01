@@ -1,0 +1,28 @@
+<!doctype html>
+<!--
+  Copyright (C) 2026 bouncyball
+  Licensed under the Apache License, Version 2.0; see the LICENSE file at the project's root.
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>uniapi underlay test</title>
+<style>
+    /* The left half opaque (#1040ff), the right half transparent: the layer shows there. */
+    html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+    #opaque { position: fixed; left: 0; top: 0; bottom: 0; width: 50%; background: #1040ff; }
+    #results { position: fixed; left: 8px; top: 8px; right: 52%; margin: 0; color: #fff;
+               font: 11px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="opaque"></div>
+<pre id="results"></pre>
+<script src="/uniapi/uniapi.js"></script>
+<script>
+    const app = uniapi.connect({ page: 'underlay-test' });
+    app.expose({ showResults: (lines) => { document.getElementById('results').textContent = lines.join('\n'); } });
+</script>
+</body>
+</html>

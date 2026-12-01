@@ -1,0 +1,81 @@
+<!doctype html>
+<!--
+  Copyright (C) 2026 bouncyball
+  Licensed under the Apache License, Version 2.0; see the LICENSE file at the project's root.
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>uniapi underlay</title>
+<style>
+    /* Transparent: the program's native layer shows through everywhere the page draws nothing. */
+    html, body { margin: 0; height: 100%; background: transparent; color: #eef0f3;
+                 font: 14px/1.45 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+    .card {
+        position: absolute; top: 24px; left: 24px; width: 300px; padding: 16px 18px;
+        border-radius: 12px; background: #1b1e23; border: 1px solid #2f3339;
+    }
+    .card h1 { margin: 0 0 4px; font-size: 17px; }
+    .card p { margin: 0 0 12px; color: #9aa1ab; font-size: 13px; }
+    .card dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 12px 0 0;
+               font-variant-numeric: tabular-nums; font-size: 13px; }
+    .card dt { color: #9aa1ab; }
+    .card dd { margin: 0; }
+    .bar {
+        position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 24px;
+        display: flex; gap: 10px; align-items: center;
+        background: linear-gradient(transparent, rgba(0, 0, 0, 0.75));
+    }
+    button {
+        padding: 7px 14px; border-radius: 8px; border: 1px solid #3a3f47; background: rgba(35, 38, 43, 0.85);
+        color: #eef0f3; font: 600 13px "Segoe UI", system-ui, sans-serif; cursor: pointer;
+    }
+    button:hover { border-color: #4c8dff; }
+    button[aria-pressed="true"] { background: #1d3461; border-color: #4c8dff; }
+    .note { margin-left: auto; color: #c9ced6; font-size: 12px; }
+</style>
+</head>
+<body>
+<section class="card">
+    <h1>A native layer under the page</h1>
+    <p>The moving picture is drawn by the program on the GPU; this page lies over it, transparent but
+       for its controls.</p>
+    <dl>
+        <dt>Drawn with</dt><dd id="api">…</dd>
+        <dt>Size</dt><dd id="size">…</dd>
+        <dt>Frames a second</dt><dd id="fps">…</dd>
+    </dl>
+</section>
+<div class="bar">
+    <button type="button" id="layer" aria-pressed="true">Layer</button>
+    <button type="button" id="drawing" aria-pressed="true">Drawing</button>
+    <span class="note">The bar is half transparent: the layer shows through it, darkened.</span>
+</div>
+<script src="/uniapi/uniapi.js"></script>
+<script>
+    const app = uniapi.connect({ page: 'underlay' });
+    const $ = (id) => document.getElementById(id);
+    const toggle = async (id, call) => {
+        const button = $(id);
+        const on = button.getAttribute('aria-pressed') !== 'true';
+        const result = await app.native[call](on);
+        button.setAttribute('aria-pressed', String(call === 'underlay' ? !!result : on));
+    };
+    $('layer').addEventListener('click', () => toggle('layer', 'underlay'));
+    $('drawing').addEventListener('click', () => toggle('drawing', 'drawing'));
+
+    let lastFrames = 0;
+    let lastAt = performance.now();
+    setInterval(async () => {
+        const s = await app.native.status();
+        const now = performance.now();
+        $('api').textContent = s.api;
+        $('size').textContent = `${s.width} × ${s.height} px`;
+        $('fps').textContent = ((s.frames - lastFrames) * 1000 / (now - lastAt)).toFixed(0);
+        lastFrames = s.frames;
+        lastAt = now;
+    }, 500);
+</script>
+</body>
+</html>

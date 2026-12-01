@@ -1073,6 +1073,172 @@ private:
     bool hasNormal_ = false, hasPrevious_ = false;
 };
 
+// --- The underlay ---
+// The program's own widget under the page (Window::setUnderlay): a GtkGLArea, say. The first time
+// one is set, the web view moves into a GtkOverlay, the program's widget the overlay's child and
+// the view over it, its background transparent while a widget is set; the window's tree is left
+// as it was until then. Taken away, an empty box takes the widget's place (the view stays in the
+// overlay) and the view's background comes back. The page area's size goes to onUnderlayResized
+// in physical pixels: GTK 3 at each allocation, GTK 4 checked each frame (no allocation signal).
+class GtkUnderlay {
+public:
+    ~GtkUnderlay() { Detach(); }
+
+    // The window and its view, once the view is in the window: a widget set before goes in now.
+    void Attach(GtkWindow* window, WebKitWebView* view, int background, std::function<void(int, int)> report) {
+        window_ = window;
+        view_ = view;
+        background_ = background;
+        report_ = std::move(report);
+        if (widget_) Build();
+    }
+
+    // A GtkWidget* (any other object is refused), or nullptr to take it away.
+    bool Set(void* native) {
+        GtkWidget* widget = nullptr;
+        if (native) {
+            if (!G_IS_OBJECT(native) || !GTK_IS_WIDGET(native)) return false;
+            widget = GTK_WIDGET(native);
+        }
+        if (widget == widget_) return true;
+        GtkWidget* old = widget_;
+        widget_ = widget ? GTK_WIDGET(g_object_ref_sink(widget)) : nullptr;
+        if (window_ && view_) {
+            if (!overlay_ && widget_) {
+                Build();
+            } else if (overlay_) {
+                Swap(widget_ ? widget_ : Placeholder());
+            }
+            Background();
+            lastWidth_ = lastHeight_ = -1;
+            Report();
+        }
+        if (old) g_object_unref(old);
+        return true;
+    }
+
+    // The window is going (its widgets with it): no more events, the references let go.
+    void Detach() {
+#ifdef UNIAPI_GTK4
+        if (tick_ && overlay_) gtk_widget_remove_tick_callback(overlay_, tick_);
+#else
+        if (overlay_) g_signal_handlers_disconnect_by_data(overlay_, this);
+#endif
+        tick_ = 0;
+        overlay_ = nullptr;
+        if (widget_) g_object_unref(widget_);
+        widget_ = nullptr;
+        if (placeholder_) g_object_unref(placeholder_);
+        placeholder_ = nullptr;
+        window_ = nullptr;
+        view_ = nullptr;
+    }
+
+private:
+    // The view out of the window, into an overlay over the program's widget.
+    void Build() {
+        GtkWidget* view = GTK_WIDGET(view_);
+        g_object_ref(view);
+        overlay_ = gtk_overlay_new();
+#ifdef UNIAPI_GTK4
+        gtk_window_set_child(window_, nullptr);
+        gtk_overlay_set_child(GTK_OVERLAY(overlay_), widget_);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), view);
+        gtk_overlay_set_measure_overlay(GTK_OVERLAY(overlay_), view, TRUE);  // the view's minimum size counts
+        gtk_window_set_child(window_, overlay_);
+        tick_ = gtk_widget_add_tick_callback(overlay_, +[](GtkWidget*, GdkFrameClock*, gpointer self) -> gboolean {
+            static_cast<GtkUnderlay*>(self)->Report();
+            return G_SOURCE_CONTINUE;
+        }, this, nullptr);
+#else
+        gtk_container_remove(GTK_CONTAINER(window_), view);
+        gtk_container_add(GTK_CONTAINER(overlay_), widget_);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), view);
+        // GTK 3's overlay measures its child alone: the view's minimum size (minWidth) goes on it.
+        int w = -1, h = -1;
+        gtk_widget_get_size_request(view, &w, &h);
+        gtk_widget_set_size_request(overlay_, w, h);
+        gtk_container_add(GTK_CONTAINER(window_), overlay_);
+        g_signal_connect(overlay_, "size-allocate", G_CALLBACK(+[](GtkWidget*, GdkRectangle*, gpointer self) {
+                             static_cast<GtkUnderlay*>(self)->Report();
+                         }), this);
+        gtk_widget_show(widget_);
+        gtk_widget_show(view);
+        gtk_widget_show(overlay_);
+#endif
+        g_object_unref(view);
+        gtk_widget_grab_focus(view);  // the page keeps the keyboard
+        Background();
+        Report();
+    }
+
+    // Another widget under the view (the program's, or the placeholder when taken away).
+    void Swap(GtkWidget* widget) {
+#ifdef UNIAPI_GTK4
+        gtk_overlay_set_child(GTK_OVERLAY(overlay_), widget);
+#else
+        if (GtkWidget* child = gtk_bin_get_child(GTK_BIN(overlay_))) gtk_container_remove(GTK_CONTAINER(overlay_), child);
+        gtk_container_add(GTK_CONTAINER(overlay_), widget);
+        gtk_widget_show(widget);
+#endif
+    }
+
+    GtkWidget* Placeholder() {
+        if (!placeholder_) {
+#ifdef UNIAPI_GTK4
+            placeholder_ = GTK_WIDGET(g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0)));
+#else
+            placeholder_ = GTK_WIDGET(g_object_ref_sink(gtk_event_box_new()));
+#endif
+        }
+        return placeholder_;
+    }
+
+    // Transparent while a widget is set; else backgroundColor (WebKit's own white without one).
+    void Background() {
+        GdkRGBA color = {1, 1, 1, 1};
+        if (widget_) {
+            color = {0, 0, 0, 0};
+        } else if (background_ >= 0) {
+            color = {((background_ >> 16) & 0xff) / 255.0f, ((background_ >> 8) & 0xff) / 255.0f, (background_ & 0xff) / 255.0f, 1};
+        }
+        webkit_web_view_set_background_color(view_, &color);
+    }
+
+    // The page area in physical pixels, when it changes (and a widget is set).
+    void Report() {
+        if (!overlay_ || !widget_ || !report_) return;
+#ifdef UNIAPI_GTK4
+        double scale = gtk_widget_get_scale_factor(overlay_);
+#if GTK_CHECK_VERSION(4, 12, 0)
+        if (GtkNative* native = gtk_widget_get_native(overlay_)) {
+            if (GdkSurface* surface = gtk_native_get_surface(native)) scale = gdk_surface_get_scale(surface);
+        }
+#endif
+        const int width = int(gtk_widget_get_width(overlay_) * scale + 0.5);
+        const int height = int(gtk_widget_get_height(overlay_) * scale + 0.5);
+#else
+        const int scale = gtk_widget_get_scale_factor(overlay_);
+        const int width = gtk_widget_get_allocated_width(overlay_) * scale;
+        const int height = gtk_widget_get_allocated_height(overlay_) * scale;
+#endif
+        if (width <= 0 || height <= 0 || (width == lastWidth_ && height == lastHeight_)) return;
+        lastWidth_ = width;
+        lastHeight_ = height;
+        report_(width, height);
+    }
+
+    GtkWindow* window_ = nullptr;
+    WebKitWebView* view_ = nullptr;
+    GtkWidget* overlay_ = nullptr;      // made on first use; owned by the window
+    GtkWidget* widget_ = nullptr;       // the program's (a reference of ours while set)
+    GtkWidget* placeholder_ = nullptr;  // under the view once the widget is taken away
+    int background_ = -1;
+    std::function<void(int, int)> report_;
+    int lastWidth_ = -1, lastHeight_ = -1;
+    guint tick_ = 0;
+};
+
 // --- Where the page may go, and files dropped on it ---
 // The app's pages load; files never; another site opens outside the app (the core decides): a
 // link or window.open to it (a new window: never one of the page's own), a form sent there, or a
@@ -1216,7 +1382,11 @@ class LinuxBackend final : public Backend, public ViewHost {
 public:
     LinuxBackend(const AppOptions& options, BackendEvents events)
         : options_(options), events_(std::move(events)),
-          origin_(std::string(kScheme) + "://" + options.host), uiThread_(std::this_thread::get_id()) {}
+          origin_(std::string(kScheme) + "://" + options.host), uiThread_(std::this_thread::get_id()) {
+        // GTK starts with the App, not at run(): a program makes its widgets before run() (the
+        // underlay's GtkWidget, Window::setUnderlay), and GTK must be up for that.
+        gtkReady_ = StartGtk();
+    }
 
     ~LinuxBackend() override {
         if (gNotifying == this) gNotifying = nullptr;
@@ -1240,22 +1410,23 @@ public:
         if (context_) g_object_unref(context_);
     }
 
-    int Run() override {
+    // The environment GTK and WebKit read as they start, set first (setenv is safe only before
+    // GTK's helper threads exist), then GTK itself. False: no display.
+    bool StartGtk() {
         // Shared memory: find the extension, and set GIGACAGE_ENABLED before GTK starts its
         // helper threads (setenv isn't safe while another thread reads the environment). If a
         // dialog or alert() started GTK already, the environment is left alone and streams
         // use the fetch fallback for this run.
-        std::string extensionDir;
         if (options_.sharedMemory) {
-            extensionDir = ExtensionDirectory();
+            extensionDir_ = ExtensionDirectory();
             const char* gigacage = getenv("GIGACAGE_ENABLED");
             const bool alreadyOff = gigacage && std::strcmp(gigacage, "no") == 0;
-            if (extensionDir.empty()) {
+            if (extensionDir_.empty()) {
                 g_debug("shared memory off: %s not found", kExtensionFile);
             } else if (!alreadyOff && gtkStarted) {
-                g_debug("shared memory off: GTK was started before run() (a dialog or alert), too late "
+                g_debug("shared memory off: GTK was started before the App (a dialog or alert), too late "
                         "to set GIGACAGE_ENABLED safely");
-                extensionDir.clear();
+                extensionDir_.clear();
             } else if (!alreadyOff) {
                 setenv("GIGACAGE_ENABLED", "no", 1);  // inherited by the web process; see the top
             }
@@ -1265,12 +1436,16 @@ public:
         // GTK and the web processes start (setenv is safe only before GTK's threads exist, as above).
         if (!options_.dmabufRenderer) {
             if (gtkStarted) {
-                g_debug("dmabufRenderer = false ignored: GTK was started before run() (a dialog or alert)");
+                g_debug("dmabufRenderer = false ignored: GTK was started before the App (a dialog or alert)");
             } else {
                 setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
             }
         }
-        if (!InitGtk()) {
+        return InitGtk();
+    }
+
+    int Run() override {
+        if (!gtkReady_) {
             g_printerr("uniapi: cannot open a display (GTK failed to initialize)\n");
             return 1;
         }
@@ -1338,15 +1513,15 @@ public:
         webkit_security_manager_register_uri_scheme_as_cors_enabled(security, kScheme);
 
         // Shared memory: point WebKitGTK at the extension before the web process starts.
-        const bool tryShared = !extensionDir.empty();
+        const bool tryShared = !extensionDir_.empty();
         tryShared_ = tryShared;
         if (tryShared) {
 #ifdef UNIAPI_GTK4
-            webkit_web_context_set_web_process_extensions_directory(context, extensionDir.c_str());
+            webkit_web_context_set_web_process_extensions_directory(context, extensionDir_.c_str());
             // The web process runs in a sandbox, which only sees paths it is given.
-            webkit_web_context_add_path_to_sandbox(context, extensionDir.c_str(), TRUE);
+            webkit_web_context_add_path_to_sandbox(context, extensionDir_.c_str(), TRUE);
 #else
-            webkit_web_context_set_web_extensions_directory(context, extensionDir.c_str());
+            webkit_web_context_set_web_extensions_directory(context, extensionDir_.c_str());
 #endif
         }
 
@@ -1429,6 +1604,9 @@ public:
         }
 #endif
         placement_.ApplyPending();  // minimize(), maximize() before it existed
+        underlay_.Attach(window_, webview_, ColorValue(options_.backgroundColor), [this](int w, int h) {
+            if (events_.onUnderlayResized) events_.onUnderlayResized(w, h);
+        });  // a widget set before the window existed goes in now (Window::setUnderlay)
         gtk_widget_grab_focus(view);  // keyboard shortcuts work without a click
         // Minimum size of the page's area (the view), like width/height.
         if (options_.minWidth > 0 || options_.minHeight > 0) {
@@ -1578,6 +1756,7 @@ public:
     void SetState(WindowState state) override { placement_.SetState(state); }
     Bounds NormalBounds() const override { return placement_.NormalBounds(options_.width, options_.height); }
     bool SetAlwaysOnTop(bool on) override { return placement_.SetAlwaysOnTop(on); }
+    bool SetUnderlay(void* native) override { return underlay_.Set(native); }
     bool IsAlwaysOnTop() const override { return placement_.IsAlwaysOnTop(); }
     std::vector<Screen> Screens() const override { return placement_.Screens(); }
     std::vector<Rect> ScreenAreas() const override { return GtkPlacement::ScreenAreas(); }
@@ -2260,6 +2439,7 @@ private:
         CloseWindows();  // every further window closes with the main one (their onClosed first)
         if (events_.onClosed) events_.onClosed();  // its placement read while the window is there
         placement_.Detach();
+        underlay_.Detach();
         webview_ = nullptr;
         window_ = nullptr;
         if (loop_) g_main_loop_quit(loop_);
@@ -2298,6 +2478,9 @@ private:
     bool everShown_ = false;              // it has been shown (started hidden: once shown)
     bool closeAsked_ = false;             // Quit: closing without asking (AskClose)
     GtkPlacement placement_;
+    GtkUnderlay underlay_;  // Window::setUnderlay
+    std::string extensionDir_;  // the web process extension's, for shared memory (empty: off)
+    bool gtkReady_ = false;     // GTK started (StartGtk, in the constructor)
     guint32 colorScheme_ = 0;             // the portal's: 0 none, 1 prefer dark, 2 prefer light
 #ifndef UNIAPI_GTK4
     GdkPixbuf* icon_ = nullptr;
@@ -2340,6 +2523,7 @@ public:
         g_cancellable_cancel(cancellable_);
         g_object_unref(cancellable_);
         placement_.Detach();
+        underlay_.Detach();
         if (window_) {
             // Closed without events (the App ending while it is open).
             g_signal_handlers_disconnect_by_data(window_, this);
@@ -2466,6 +2650,9 @@ public:
         }
 #endif
         placement_.ApplyPending();
+        underlay_.Attach(window_, webview_, ColorValue(options_.backgroundColor), [this](int w, int h) {
+            if (events_.onUnderlayResized) events_.onUnderlayResized(w, h);
+        });  // a widget set before the window existed goes in now (Window::setUnderlay)
         gtk_widget_grab_focus(view);
         if (options_.minWidth > 0 || options_.minHeight > 0) {
             gtk_widget_set_size_request(view, options_.minWidth > 0 ? options_.minWidth : -1,
@@ -2563,6 +2750,7 @@ public:
     void SetState(WindowState state) override { placement_.SetState(state); }
     Bounds NormalBounds() const override { return placement_.NormalBounds(options_.width, options_.height); }
     bool SetAlwaysOnTop(bool on) override { return placement_.SetAlwaysOnTop(on); }
+    bool SetUnderlay(void* native) override { return underlay_.Set(native); }
     bool IsAlwaysOnTop() const override { return placement_.IsAlwaysOnTop(); }
     std::vector<Screen> Screens() const override { return placement_.Screens(); }
 
@@ -2716,6 +2904,7 @@ private:
         closing_ = true;
         if (events_.onClosed) events_.onClosed();  // the core destroys this object later (posted)
         placement_.Detach();
+        underlay_.Detach();
         webview_ = nullptr;
         window_ = nullptr;
     }
@@ -2734,6 +2923,7 @@ private:
     bool everShown_ = false;
     bool closeAsked_ = false;             // Close: closing without asking (AskClose)
     GtkPlacement placement_;
+    GtkUnderlay underlay_;  // Window::setUnderlay
     bool readyReported_ = false;
     bool handshakeSent_ = false;
     guint handshakeTimeout_ = 0;

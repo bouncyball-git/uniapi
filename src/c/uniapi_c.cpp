@@ -1109,6 +1109,18 @@ void uniapi_window_on_placement_changed(uniapi_window* window, uniapi_callback h
     });
 }
 
+int uniapi_window_set_underlay(uniapi_window* window, void* native) {
+    return Guard(0, [&] { return WindowOf(window).setUnderlay(native) ? 1 : 0; });
+}
+
+void uniapi_window_on_underlay_resized(uniapi_window* window, uniapi_size_handler handler, void* user) {
+    GuardVoid([&] {
+        WindowOf(window).onUnderlayResized =
+            handler ? std::function<void(int, int)>([handler, user](int width, int height) { handler(user, width, height); })
+                    : nullptr;
+    });
+}
+
 void uniapi_window_show(uniapi_window* window) {
     GuardVoid([&] { WindowOf(window).show(); });
 }

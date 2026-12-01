@@ -220,7 +220,7 @@ struct AppOptions {
     // through memory: WebGL runs at about 40 % of its speed and animation costs CPU (a page of
     // animated canvases: 0.67 of a core instead of 0.33; hello, idle: 0.05 instead of 0.01).
     // Worth it only for a page that hardly moves and must show at once. For the whole process,
-    // so the first App's choice counts, made before GTK starts (a dialog before run() is too
+    // so the first App's choice counts, made before GTK starts (a dialog before the App is too
     // late). It is WebKit's WEBKIT_DISABLE_DMABUF_RENDERER: a value set in the environment wins,
     // and GTK 3 under X11 has the renderer off anyway. Ignored on Windows and macOS.
     bool dmabufRenderer = true;
@@ -713,6 +713,29 @@ public:
     // objects, which have no paths), except on GTK 4, which gives the files to one of the two. A
     // dropped file never replaces the page.
     std::function<void(const std::vector<std::string>& paths, int x, int y)> onFileDrop;
+
+    // --- A native layer under the page ---
+    // Something the program draws itself, natively (video, 3D), shown under the page and filling
+    // its area: the page shows it wherever it is transparent (its own background and elements left
+    // transparent, in CSS). No copies through the page: the program draws on the GPU and the
+    // system composes the layer and the page. The object is the platform's own, made by the
+    // program:
+    //   Windows  an IDXGISwapChain1* made with IDXGIFactory2::CreateSwapChainForComposition (on a
+    //            D3D11 or D3D12 device; any format it takes, FP16 for HDR), shown through
+    //            DirectComposition at one pixel per pixel from the page area's top-left corner
+    //   macOS    a CALayer* (a CAMetalLayer, say), put in a layer-backed view under the web view
+    //            and sized to the page area
+    //   Linux    a GtkWidget* (a GtkGLArea, say), put under the web view in an overlay and sized to
+    //            the page area
+    // While one is set the web view's own background is transparent (where the page has none,
+    // the layer shows); nullptr takes it away and brings backgroundColor back. Before the window
+    // exists it is kept and set when it does. Returns false for an object that isn't one of
+    // these (or where the platform can't). The program keeps its object alive while it is set.
+    // UI thread only.
+    bool setUnderlay(void* native);
+    // The page area's size in physical pixels: when an underlay is set, and each time it changes
+    // while it is (a resize, another screen's scale). A swapchain is resized to it. UI thread.
+    std::function<void(int width, int height)> onUnderlayResized;
 
     App& app() const;
 

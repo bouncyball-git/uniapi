@@ -755,6 +755,34 @@ options.rememberPlacement = "main";                  // saved on close, restored
   `_set_placement`, `_on_placement_changed` (the main window: `uniapi_main_window(app)`), and
   `remember_placement` in both option structs.
 
+### A native layer under the page
+
+*API guide: [A native layer under the page](https://bouncyball-git.github.io/uniapi/doc/api.html#underlay)*
+
+The program draws something itself, natively (video, 3D), and the page lies over it, transparent
+but for its controls: no stream, no copy through the page.
+
+```cpp
+// Windows: a swapchain made for composition on the program's own D3D11/D3D12 device
+factory->CreateSwapChainForComposition(device, &desc, nullptr, &swapChain);
+app.onUnderlayResized = [&](int w, int h) { swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0); };
+app.setUnderlay(swapChain.Get());   // the page's CSS: background: transparent
+app.setUnderlay(nullptr);           // taken away: backgroundColor shows again
+```
+
+- `setUnderlay(native)`: Windows an `IDXGISwapChain1*` made with `CreateSwapChainForComposition`
+  (DirectComposition, behind the WebView2's child window: windowed hosting stays, so input works
+  as always); macOS a `CALayer*` (a `CAMetalLayer`, say) in a layer-backed view under the
+  WKWebView; Linux a `GtkWidget*` (a `GtkGLArea`, say) under the WebKitWebView in a `GtkOverlay`.
+  While set the web view's own background is transparent. False for another kind of object. UI
+  thread only; set before `run()` it is put in when the window is made. Every window can have one.
+- `onUnderlayResized(width, height)`: the page area in physical pixels, at once and at each change.
+- `examples/uniapi_underlay` (Direct3D 11, Metal, OpenGL) and `tests/underlay` (ctest `underlay`:
+  the composed pixels checked; Linux can't read the screen, so those checks say so there).
+- C: `uniapi_window_set_underlay`, `uniapi_window_on_underlay_resized`.
+- WebView2's experimental texture streams (a page gets D3D textures as a `MediaStream`) aren't
+  used: prerelease SDK and a preview runtime only.
+
 ### Links, dropped files, the clipboard, one instance
 
 *API guide: [Links, drops, clipboard](https://bouncyball-git.github.io/uniapi/doc/api.html#desktop)*

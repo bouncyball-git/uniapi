@@ -594,6 +594,7 @@ public:
     detail::Bounds NormalBounds() const override { return backend_.NormalBounds(); }
     bool SetAlwaysOnTop(bool on) override { return backend_.SetAlwaysOnTop(on); }
     bool IsAlwaysOnTop() const override { return backend_.IsAlwaysOnTop(); }
+    bool SetUnderlay(void* native) override { return backend_.SetUnderlay(native); }
     std::vector<Screen> Screens() const override { return backend_.Screens(); }
 
 private:
@@ -652,6 +653,7 @@ struct Window::Impl : std::enable_shared_from_this<Window::Impl> {
     void ApplyPlacement(detail::SavedPlacement placement);
     void RestorePlacement(const std::string& name);
     void OnPlacementChanged();
+    void OnUnderlayResized(int width, int height);
     void KeepPlacement();
     void OnExternalNavigation(const std::string& url);
     void OnFileDrop(const std::vector<std::string>& paths, int x, int y);
@@ -1744,6 +1746,11 @@ bool Window::alwaysOnTop() const {
     return impl_->window && !impl_->closed && impl_->window->IsAlwaysOnTop();
 }
 
+bool Window::setUnderlay(void* native) {
+    UiOnly(*impl_, "Window::setUnderlay");
+    return impl_->window && !impl_->closed && impl_->window->SetUnderlay(native);
+}
+
 std::string Window::placement() const {
     UiOnly(*impl_, "Window::placement");
     const std::optional<detail::SavedPlacement> p = impl_->CurrentPlacement();
@@ -1800,6 +1807,13 @@ void Window::Impl::OnPlacementChanged() {
     if (owner && owner->onPlacementChanged) {
         auto handler = owner->onPlacementChanged;  // a copy: it may replace itself
         RunGuarded("onPlacementChanged", handler);
+    }
+}
+
+void Window::Impl::OnUnderlayResized(int width, int height) {
+    if (owner && owner->onUnderlayResized) {
+        auto handler = owner->onUnderlayResized;  // a copy: it may replace itself
+        RunGuarded("onUnderlayResized", [&] { handler(width, height); });
     }
 }
 
@@ -2049,6 +2063,7 @@ detail::BackendEvents Window::Impl::Events() {
         self->OnFileDrop(paths, x, y);
     };
     backendEvents.onPlacementChanged = [self] { self->OnPlacementChanged(); };
+    backendEvents.onUnderlayResized = [self](int width, int height) { self->OnUnderlayResized(width, height); };
     backendEvents.onNotificationClicked = [self](const std::string& id) { self->OnNotificationClicked(id); };
     backendEvents.onOpenFiles = [self](const std::vector<std::string>& paths) { self->OnOpenFiles(paths); };
     backendEvents.onClosed = [self] { self->OnClosed(); };

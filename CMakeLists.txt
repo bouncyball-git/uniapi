@@ -286,8 +286,9 @@ if(WIN32)
     target_include_directories(uniapi PRIVATE ${webview2_sdk_SOURCE_DIR}/build/native/include)
     target_compile_definitions(uniapi PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     # Static loader: no WebView2Loader.dll to ship. dwmapi: dark title bars. shcore: monitors' DPI.
+    # dcomp: the underlay (Window::setUnderlay) shown through DirectComposition.
     target_link_libraries(uniapi PRIVATE
-        ${webview2_sdk_SOURCE_DIR}/build/native/${WEBVIEW2_ARCH}/WebView2LoaderStatic.lib dwmapi shcore)
+        ${webview2_sdk_SOURCE_DIR}/build/native/${WEBVIEW2_ARCH}/WebView2LoaderStatic.lib dwmapi shcore dcomp)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # GTK + WebKitGTK. UNIAPI_GTK=auto takes GTK 4 + webkitgtk-6.0 when installed, GTK 3 +
     # webkit2gtk-4.1 otherwise; 4 or 3 insists on one. Packages: see the README.
@@ -354,8 +355,9 @@ elseif(APPLE)
     # library stays C++. No shared memory: streams use the fetch fallback.
     target_sources(uniapi PRIVATE src/platform/macos/backend_macos.mm)
     set_source_files_properties(src/platform/macos/backend_macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    # QuartzCore: the underlay's CALayer (Window::setUnderlay).
     target_link_libraries(uniapi PRIVATE "-framework Cocoa" "-framework WebKit" "-framework UniformTypeIdentifiers"
-        "-framework UserNotifications")
+        "-framework UserNotifications" "-framework QuartzCore")
 else()
     message(FATAL_ERROR "uniapi supports Windows, Linux and macOS only.")
 endif()
@@ -373,6 +375,7 @@ if(UNIAPI_BUILD_EXAMPLES)
     add_subdirectory(examples/uniapi_logo)
     add_subdirectory(examples/uniapi_notify)
     add_subdirectory(examples/uniapi_tray)
+    add_subdirectory(examples/uniapi_underlay)
 endif()
 
 if(UNIAPI_BUILD_TESTS)

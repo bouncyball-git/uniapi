@@ -24,6 +24,7 @@
 #include "core/backend.hpp"
 
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
@@ -168,6 +169,14 @@ using uniapi::detail::MacWindow;
 
 @interface UniapiWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, assign) MacWindow* host;
+@end
+
+// Under the web view while the program has a layer there (Window::setUnderlay): a layer-backed
+// view holding the program's CALayer, kept at its size and the screen's scale.
+@interface UniapiUnderlayView : NSView
+@property(nonatomic, strong) CALayer* program;
+@property(nonatomic, assign) MacWindow* host;
+- (void)place;
 @end
 
 @interface UniapiViewDelegate : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
@@ -572,6 +581,29 @@ public:
 
     bool IsAlwaysOnTop() const override { return window_ ? window_.level >= NSFloatingWindowLevel : onTop_; }
 
+    // The program's CALayer under the page (Window::setUnderlay); nullptr takes it away. Any
+    // other Objective-C object is refused. Set before the window exists: put in when it is made.
+    bool SetUnderlay(void* native) override {
+        CALayer* layer = nil;
+        if (native) {
+            id object = (__bridge id)native;
+            if (![object isKindOfClass:[CALayer class]]) return false;
+            layer = (CALayer*)object;
+        }
+        underlayLayer_ = layer;
+        if (window_ && view_) ApplyUnderlay();
+        return true;
+    }
+
+    // The underlay view's size in physical pixels changed: onUnderlayResized (while one is set).
+    void UnderlayPlaced(int width, int height) {
+        if (!underlayLayer_ || closing_ || width <= 0 || height <= 0) return;
+        if (width == underlayWidth_ && height == underlayHeight_) return;
+        underlayWidth_ = width;
+        underlayHeight_ = height;
+        if (events_.onUnderlayResized) events_.onUnderlayResized(width, height);
+    }
+
     // The screens' whole frames, in top-left coordinates. The first is the primary one (the menu
     // bar's, at 0,0); current is the one most of the window is on (none before it exists).
     std::vector<Screen> Screens() const override {
@@ -800,6 +832,12 @@ private:
     UniapiNSWindow* window_ = nil;
     WKWebView* view_ = nil;
     UniapiWindowDelegate* windowDelegate_ = nil;
+    // The underlay (SetUnderlay): the program's layer, and the view under the web view that holds
+    // it, made on first use (the window's content view then a container of the two).
+    CALayer* underlayLayer_ = nil;
+    UniapiUnderlayView* underlayView_ = nil;
+    int underlayWidth_ = -1, underlayHeight_ = -1;
+    void ApplyUnderlay();
     UniapiViewDelegate* viewDelegate_ = nil;
     UniapiSchemeHandler* scheme_ = nil;
     __weak NSWindow* owner_ = nil;
@@ -1010,6 +1048,7 @@ public:
     Bounds NormalBounds() const override { return main_->NormalBounds(); }
     bool SetAlwaysOnTop(bool on) override { return main_->SetAlwaysOnTop(on); }
     bool IsAlwaysOnTop() const override { return main_->IsAlwaysOnTop(); }
+    bool SetUnderlay(void* native) override { return main_->SetUnderlay(native); }
     std::vector<Screen> Screens() const override { return main_->Screens(); }
     // The system's WebKit, which WKWebView is. Its bundle version carries the macOS generation
     // before the WebKit version ("20621.1.15.11.10" is WebKit 621.1.15.11.10).
@@ -1365,6 +1404,7 @@ void MacWindow::Create(const std::string& origin, WKWebsiteDataStore* store, NSW
     view_.allowsLinkPreview = NO;
     view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     window_.contentView = view_;
+    if (underlayLayer_) ApplyUnderlay();  // setUnderlay before the window existed
     ApplyTitleBar();
 
     // Never an empty or white window, or a page half built: the window is on screen but fully
@@ -1451,6 +1491,9 @@ void MacWindow::OnClosing() {
     ((UniapiWebView*)view).host = nullptr;
     viewDelegate_.host = nullptr;
     windowDelegate_.host = nullptr;
+    underlayView_.host = nullptr;
+    underlayView_ = nil;
+    underlayLayer_ = nil;
     window_ = nil;
     view_ = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1511,6 +1554,81 @@ void MacWindow::OnSchemeTask(id<WKURLSchemeTask> task) {
 using uniapi::detail::gRunning;
 
 // --- Objective-C implementations -----------------------------------------------------------------
+
+// The underlay put in, changed or taken away. The first time, the window's content view becomes a
+// container: the underlay view below, the web view above (its background transparent while a
+// layer is set). Taken away, the (empty) underlay view stays and the web view's background comes
+// back: the window's colour (backgroundColor) or WebKit's own.
+void MacWindow::ApplyUnderlay() {
+    if (!window_ || !view_) return;
+    if (underlayLayer_ && !underlayView_) {
+        NSView* container = [[NSView alloc] initWithFrame:window_.contentView.frame];
+        container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        UniapiUnderlayView* under = [[UniapiUnderlayView alloc] initWithFrame:container.bounds];
+        under.wantsLayer = YES;
+        under.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        under.host = this;
+        WKWebView* view = view_;
+        const bool focused = window_.firstResponder == view;
+        [view removeFromSuperview];
+        view.frame = container.bounds;
+        [container addSubview:under];
+        [container addSubview:view positioned:NSWindowAbove relativeTo:under];
+        window_.contentView = container;
+        if (focused || !window_.firstResponder || window_.firstResponder == window_) [window_ makeFirstResponder:view];
+        underlayView_ = under;
+    }
+    if (UniapiUnderlayView* under = underlayView_) {
+        if (under.program != underlayLayer_) {
+            [under.program removeFromSuperlayer];
+            under.program = underlayLayer_;
+            if (underlayLayer_) [under.layer addSublayer:underlayLayer_];
+        }
+        underlayWidth_ = underlayHeight_ = -1;
+        [under place];
+    }
+    if (underlayLayer_) {
+        [view_ setValue:@NO forKey:@"drawsBackground"];
+        view_.underPageBackgroundColor = NSColor.clearColor;
+    } else if (setup_.background >= 0) {
+        view_.underPageBackgroundColor = window_.backgroundColor;  // drawsBackground stays off, as made
+    } else {
+        [view_ setValue:@YES forKey:@"drawsBackground"];
+        view_.underPageBackgroundColor = nil;  // (null_resettable: WebKit's own)
+    }
+}
+
+@implementation UniapiUnderlayView
+- (BOOL)isFlipped {
+    return YES;
+}
+- (void)layout {
+    [super layout];
+    [self place];
+}
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    [self place];
+}
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self place];
+}
+// The program's layer at this view's size, at the screen's scale; the size in pixels to the host.
+- (void)place {
+    const CGFloat scale = self.window ? self.window.backingScaleFactor : 1.0;
+    if (CALayer* program = self.program) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];  // no implicit animation as it resizes
+        program.frame = self.layer.bounds;
+        program.contentsScale = scale;
+        [CATransaction commit];
+    }
+    if (MacWindow* host = self.host) {
+        host->UnderlayPlaced(int(lround(NSWidth(self.bounds) * scale)), int(lround(NSHeight(self.bounds) * scale)));
+    }
+}
+@end
 
 @implementation UniapiWindowDelegate
 // The close button and Cmd+W (performClose:) ask; Close() ([window close]) doesn't.

@@ -484,6 +484,14 @@ char* uniapi_window_placement(const uniapi_window* window);
 int uniapi_window_set_placement(uniapi_window* window, const char* placement);
 /* Moved, resized, minimised, maximised or restored (often, while dragged). */
 void uniapi_window_on_placement_changed(uniapi_window* window, uniapi_callback handler, void* user);
+/* A native layer under the page (Window::setUnderlay): the platform's own object, drawn by the
+ * program and shown wherever the page is transparent: Windows an IDXGISwapChain1* made with
+ * CreateSwapChainForComposition, macOS a CALayer*, Linux a GtkWidget*; NULL takes it away.
+ * 0 for an object the platform doesn't take (or off the UI thread). */
+int uniapi_window_set_underlay(uniapi_window* window, void* native);
+/* While an underlay is set: the page area in physical pixels, at once and at each change. */
+typedef void (*uniapi_size_handler)(void* user, int width, int height);
+void uniapi_window_on_underlay_resized(uniapi_window* window, uniapi_size_handler handler, void* user);
 void uniapi_window_show(uniapi_window* window);  /* as uniapi_show */
 void uniapi_window_hide(uniapi_window* window);  /* as uniapi_hide: only this window hides */
 int uniapi_window_visible(const uniapi_window* window);
