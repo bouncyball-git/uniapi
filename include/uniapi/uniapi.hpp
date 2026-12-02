@@ -134,7 +134,8 @@ struct AppOptions {
     std::string backgroundColor;
     bool resizable = true;   // false: fixed size, no maximize
     // Resizing keeps the page area's width:height (that of width and height above). Done on
-    // Windows, macOS, and on Linux with GTK 3 under X11. Wayland and GTK 4 have no way to ask for it:
+    // Windows, macOS, and on Linux with GTK 3 (on Wayland GTK keeps it itself, only while the window
+    // is neither maximised nor full screen, so that it fills those). GTK 4 has no way to ask for it:
     // there the window resizes freely, so a page that must keep its shape scales itself.
     bool keepAspectRatio = false;
     bool fullscreen = false; // start in full screen (see App::setFullscreen)

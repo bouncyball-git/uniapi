@@ -457,17 +457,31 @@ void OpenDevToolsOf(WebKitWebView* view, bool devTools) {
 }
 
 // A window's geometry hints (GTK 3; GTK 4 has none, so there this does nothing):
-// - keepAspectRatio: an aspect hint, which X11 window managers apply while resizing. Wayland has
-//   no such request.
+// - keepAspectRatio: an aspect hint, which X11 window managers apply while resizing; on Wayland
+//   GTK applies it itself, to each size the compositor gives.
 // - the maximum size (maxWidth, maxHeight; a side left at 0 has none), which the window manager
 //   and compositor apply, on X11 and Wayland.
+// On Wayland the aspect only while the window is normal (`large`: about to be maximised or full
+// screen): GTK applies it to a maximised or full-screen size too, so a full-screen window took the
+// page's shape (a 4:3 video's: 1600×1200 of a 1920×1200 screen), the desktop showing beside it.
+// Given to GDK at once there too: GtkWindow passes its hints on at its next layout, after the size
+// the compositor gives has been cut to the old ones. X11 window managers leave a maximised or
+// full-screen window alone: there it stays as it was. True: the aspect is set.
+bool IsX11();
 template <typename Options>
-void ApplyGeometryHints(GtkWindow* window, const Options& options) {
+bool ApplyGeometryHints(GtkWindow* window, const Options& options, bool large = false) {
 #ifndef UNIAPI_GTK4
-    if (!window) return;
+    if (!window) return false;
+    GdkWindow* surface = IsX11() ? nullptr : gtk_widget_get_window(GTK_WIDGET(window));
+    if (surface) {
+        large = large || (gdk_window_get_state(surface) &
+                          (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_TILED));
+    } else if (IsX11()) {
+        large = false;
+    }
     GdkGeometry geometry = {};
     int hints = 0;
-    if (options.keepAspectRatio && options.width > 0 && options.height > 0) {
+    if (options.keepAspectRatio && options.width > 0 && options.height > 0 && !large) {
         geometry.min_aspect = geometry.max_aspect = double(options.width) / options.height;
         hints |= GDK_HINT_ASPECT;
     }
@@ -476,10 +490,17 @@ void ApplyGeometryHints(GtkWindow* window, const Options& options) {
         geometry.max_height = options.maxHeight > 0 ? options.maxHeight : G_MAXINT;
         hints |= GDK_HINT_MAX_SIZE;
     }
-    if (hints) gtk_window_set_geometry_hints(window, nullptr, &geometry, GdkWindowHints(hints));
+    // (none: also the aspect taken away, while large)
+    if (hints || options.keepAspectRatio) {
+        gtk_window_set_geometry_hints(window, nullptr, &geometry, GdkWindowHints(hints));
+        if (surface) gdk_window_set_geometry_hints(surface, &geometry, GdkWindowHints(hints));  // (GtkWindow adds its minimum size later)
+    }
+    return hints & GDK_HINT_ASPECT;
 #else
     (void)window;
     (void)options;
+    (void)large;
+    return false;
 #endif
 }
 
@@ -597,6 +618,9 @@ class GtkPlacement {
 public:
     std::function<void()> changed;  // the window moved, was resized, minimised, maximised...
     const bool* hidden = nullptr;   // the window's: hide(), startHidden
+    // GTK 3: the window's geometry hints set again (ApplyGeometryHints), when it is maximised, full
+    // screen or tiled, or no longer; large: about to be maximised. True: the aspect was set until now.
+    std::function<bool(bool large)> hints;
 
     ~GtkPlacement() { Detach(); }
 
@@ -947,6 +971,18 @@ private:
     }
 
     void StateEvent(GdkEventWindowState* event) {
+        constexpr int kLarge = GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_TILED;
+        if ((event->changed_mask & kLarge) && hints && hints(false) && window_) {  // the aspect: only while normal
+            // Large by the desktop's doing (a title bar's button, a shortcut), the aspect still set:
+            // GTK cut the size the compositor gave to the old shape. Asked again, it comes again.
+            GdkWindow* surface = gtk_widget_get_window(GTK_WIDGET(window_));
+            const int now = event->new_window_state;
+            if (surface && (now & GDK_WINDOW_STATE_FULLSCREEN)) {
+                gdk_window_fullscreen(surface);
+            } else if (surface && (now & GDK_WINDOW_STATE_MAXIMIZED)) {
+                gdk_window_maximize(surface);
+            }
+        }
         // Some window managers resize the window first and say it is maximised after: the size
         // kept as normal is then the maximised one. What was kept before it is the normal one.
         const int large = GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN;
@@ -1040,6 +1076,8 @@ private:
                 statePending_ = true;
                 break;
             }
+#else
+            if (hints) hints(true);  // the aspect gone before the maximised size comes
 #endif
             gtk_window_maximize(window_);
             break;
@@ -1559,7 +1597,7 @@ public:
         gtk_window_set_title(window_, options_.title.c_str());
         gtk_window_set_default_size(window_, options_.width, options_.height);  // logical pixels
         gtk_window_set_resizable(window_, options_.resizable);
-        ApplyHints();
+        ApplyHints(options_.fullscreen);
         if (options_.fullscreen) {
             gtk_window_fullscreen(window_);
             fullscreen_ = true;
@@ -1574,6 +1612,11 @@ public:
         placement_.hidden = &hidden_;
         placement_.changed = [this] {
             if (events_.onPlacementChanged) events_.onPlacementChanged();
+        };
+        placement_.hints = [this](bool large) {
+            const bool had = aspect_;
+            ApplyHints(large);
+            return had && !aspect_;
         };
 
         // Pages and stream data come from the app through a custom scheme. Secure: the page is
@@ -1802,8 +1845,9 @@ public:
 #endif
     }
 
-    // keepAspectRatio and the maximum size (ApplyGeometryHints).
-    void ApplyHints() { ApplyGeometryHints(window_, options_); }
+    // keepAspectRatio and the maximum size (ApplyGeometryHints); large: about to be maximised or
+    // full screen.
+    void ApplyHints(bool large = false) { aspect_ = ApplyGeometryHints(window_, options_, large); }
 
     void SetFullscreen(bool on) override {
         if (!window_) {
@@ -1811,6 +1855,7 @@ public:
             return;
         }
         if (on) {
+            ApplyHints(true);  // the aspect gone before the full-screen size comes
             gtk_window_fullscreen(window_);
         } else {
             gtk_window_unfullscreen(window_);
@@ -2567,6 +2612,7 @@ private:
     GMainLoop* loop_ = nullptr;
     WebKitWebView* webview_ = nullptr;
     bool fullscreen_ = false;
+    bool aspect_ = false;  // GTK 3: keepAspectRatio's hint set (only while the window is normal)
     gboolean systemPrefersDark_ = FALSE;  // gtk-application-prefer-dark-theme before we changed it
     bool systemPrefersDarkRead_ = false;
     GDBusProxy* portal_ = nullptr;        // the desktop portal's settings, for the colour scheme
@@ -2667,7 +2713,7 @@ public:
             }
         }
         gtk_window_set_modal(window_, options_.modal ? TRUE : FALSE);
-        ApplyHints();
+        ApplyHints(fullscreen_);
         if (fullscreen_) gtk_window_fullscreen(window_);
 #ifndef UNIAPI_GTK4
         if (GdkPixbuf* icon = icon_ ? icon_ : backend_.Icon()) gtk_window_set_icon(window_, icon);  // the app's by default
@@ -2679,6 +2725,11 @@ public:
         placement_.hidden = &hidden_;
         placement_.changed = [this] {
             if (!closing_ && events_.onPlacementChanged) events_.onPlacementChanged();
+        };
+        placement_.hints = [this](bool large) {
+            const bool had = aspect_;
+            ApplyHints(large);
+            return had && !aspect_;
         };
 
         GtkWidget* view = backend_.NewView();
@@ -2809,6 +2860,7 @@ public:
         fullscreen_ = on;
         if (!window_) return;  // applied when it opens
         if (on) {
+            ApplyHints(true);  // the aspect gone before the full-screen size comes
             gtk_window_fullscreen(window_);
         } else {
             gtk_window_unfullscreen(window_);
@@ -2906,7 +2958,7 @@ public:
     }
 
 private:
-    void ApplyHints() { ApplyGeometryHints(window_, options_); }  // and the maximum size
+    void ApplyHints(bool large = false) { aspect_ = ApplyGeometryHints(window_, options_, large); }  // and the maximum size
 
     // As the main window's (LinuxBackend::PageLoaded).
     void PageLoaded() {
@@ -3015,6 +3067,7 @@ private:
     bool created_ = false;
     bool closing_ = false;
     bool fullscreen_ = false;
+    bool aspect_ = false;  // GTK 3: keepAspectRatio's hint set (only while the window is normal)
     bool invisible_ = false;
     guint revealTimer_ = 0;
     bool hidden_ = options_.startHidden;  // hide(), startHidden: not shown until SetVisible
