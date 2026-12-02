@@ -812,7 +812,9 @@ app.onOpenFiles = [&](const std::vector<std::string>& paths) { /* ... */ };  // 
   iframes load what they like.
 - `onFileDrop` gives the paths of files dropped on a window and where, in CSS pixels. The page
   gets its own drop event too (with `File` objects, which have no paths), except on GTK 4, which
-  gives the files to one of the two.
+  gives the files to one of the two. On GTK 4 the paths are the files' own (the drop's
+  `text/uri-list`), not the document portal's (`/run/user/N/doc/...`, slow to come and to read),
+  unless the portal is all the source offers (a sandboxed one).
 - The clipboard on Wayland: the compositor may ignore an app the person hasn't just used (a
   click or key in it), so `setClipboardText` from a timer, say, may not reach other programs.
 - `singleInstance`: a launch while the app runs hands its arguments and working folder to it

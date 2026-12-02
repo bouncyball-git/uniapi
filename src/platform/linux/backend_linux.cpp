@@ -1273,6 +1273,109 @@ void ReportDrop(const BackendEvents& events, std::vector<std::string> paths, int
     if (!paths.empty() && events.onFileDrop) events.onFileDrop(paths, x, y);
 }
 
+#ifdef UNIAPI_GTK4
+// GTK 4: files dropped on a view, read as text/uri-list when the source offers it. GTK's own file
+// list (GdkFileList) prefers the document portal's transfer when the source offers that too (KDE's
+// file manager does): the files took seconds to come, then came as paths in the portal's FUSE
+// folder (/run/user/N/doc/...), slower to read than the files themselves. GTK's file list only
+// when there is no uri list, or it holds no local files (a sandboxed source: the portal it is).
+struct FileDrop {
+    GWeakRef view;  // reported only if it is still there (the window may close meanwhile; its host goes with it)
+    const BackendEvents* events;
+    GdkDrop* drop;
+    int x, y;
+
+    static gboolean Accept(GtkDropTargetAsync*, GdkDrop* drop, gpointer) {
+        GdkContentFormats* formats =
+            gdk_content_formats_union_deserialize_gtypes(gdk_content_formats_ref(gdk_drop_get_formats(drop)));
+        const bool files = gdk_content_formats_contain_gtype(formats, GDK_TYPE_FILE_LIST);
+        gdk_content_formats_unref(formats);
+        return files && (gdk_drop_get_actions(drop) & GDK_ACTION_COPY);  // anything else: WebKit's
+    }
+    static GdkDragAction Copy(GtkDropTargetAsync*, GdkDrop*, double, double, gpointer) { return GDK_ACTION_COPY; }
+
+    static void Start(GtkWidget* view, const BackendEvents* events, GdkDrop* drop, int x, int y) {
+        auto* self = new FileDrop{{}, events, GDK_DROP(g_object_ref(drop)), x, y};
+        g_weak_ref_init(&self->view, view);
+        if (!gdk_content_formats_contain_mime_type(gdk_drop_get_formats(drop), "text/uri-list")) {
+            self->ReadFileList();
+            return;
+        }
+        static const char* kUriList[] = {"text/uri-list", nullptr};  // (GTK takes it as const char**)
+        gdk_drop_read_async(drop, kUriList, G_PRIORITY_DEFAULT, nullptr, &FileDrop::OnStream, self);
+    }
+
+    static void OnStream(GObject* source, GAsyncResult* result, gpointer data) {
+        auto* self = static_cast<FileDrop*>(data);
+        GInputStream* in = gdk_drop_read_finish(GDK_DROP(source), result, nullptr, nullptr);
+        if (!in) {
+            self->ReadFileList();
+            return;
+        }
+        GOutputStream* text = g_memory_output_stream_new_resizable();
+        g_output_stream_splice_async(
+            text, in, GOutputStreamSpliceFlags(G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET),
+            G_PRIORITY_DEFAULT, nullptr, &FileDrop::OnUriList, self);
+        g_object_unref(in);
+    }
+
+    static void OnUriList(GObject* out, GAsyncResult* result, gpointer data) {
+        auto* self = static_cast<FileDrop*>(data);
+        std::vector<std::string> paths;
+        if (g_output_stream_splice_finish(G_OUTPUT_STREAM(out), result, nullptr) >= 0) {
+            auto* memory = G_MEMORY_OUTPUT_STREAM(out);
+            const std::string list(static_cast<const char*>(g_memory_output_stream_get_data(memory)),
+                                   g_memory_output_stream_get_data_size(memory));
+            gchar** uris = g_uri_list_extract_uris(list.c_str());
+            for (gchar** uri = uris; uri && *uri; ++uri) {
+                if (char* path = g_filename_from_uri(*uri, nullptr, nullptr)) {
+                    paths.emplace_back(path);
+                    g_free(path);
+                }
+            }
+            g_strfreev(uris);
+        }
+        g_object_unref(out);
+        if (paths.empty()) {
+            self->ReadFileList();
+        } else {
+            self->Finish(std::move(paths));
+        }
+    }
+
+    void ReadFileList() {
+        gdk_drop_read_value_async(
+            drop, GDK_TYPE_FILE_LIST, G_PRIORITY_DEFAULT, nullptr,
+            +[](GObject* source, GAsyncResult* result, gpointer data) {
+                std::vector<std::string> paths;
+                if (const GValue* value = gdk_drop_read_value_finish(GDK_DROP(source), result, nullptr)) {
+                    GSList* files = gdk_file_list_get_files(static_cast<GdkFileList*>(g_value_get_boxed(value)));
+                    for (GSList* item = files; item; item = item->next) {
+                        if (char* path = g_file_get_path(G_FILE(item->data))) {
+                            paths.emplace_back(path);
+                            g_free(path);
+                        }
+                    }
+                    g_slist_free(files);
+                }
+                static_cast<FileDrop*>(data)->Finish(std::move(paths));
+            },
+            this);
+    }
+
+    void Finish(std::vector<std::string> paths) {
+        gdk_drop_finish(drop, paths.empty() ? GdkDragAction(0) : GDK_ACTION_COPY);
+        if (GObject* alive = static_cast<GObject*>(g_weak_ref_get(&view))) {
+            ReportDrop(*events, std::move(paths), x, y);
+            g_object_unref(alive);
+        }
+        g_weak_ref_clear(&view);
+        g_object_unref(drop);
+        delete this;
+    }
+};
+#endif
+
 // The navigation policy and file drops for a window's view. Host: Origin(), Events(), and (GTK 3)
 // a `dropping` flag.
 template <typename Host>
@@ -1286,22 +1389,17 @@ void ConnectDesktop(WebKitWebView* view, Host* host) {
                      host);
 #ifdef UNIAPI_GTK4
     // A drop target for files of the view's own, before WebKit's (capture phase): it takes file
-    // drops, so the page gets no drop event for them; never a navigation to the file.
-    GtkDropTarget* drop = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
+    // drops, so the page gets no drop event for them; never a navigation to the file. Read as
+    // FileDrop says (text/uri-list first, not GTK's file list).
+    GtkDropTargetAsync* drop = gtk_drop_target_async_new(nullptr, GDK_ACTION_COPY);
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(drop), GTK_PHASE_CAPTURE);
+    g_signal_connect(drop, "accept", G_CALLBACK(FileDrop::Accept), nullptr);
+    g_signal_connect(drop, "drag-enter", G_CALLBACK(FileDrop::Copy), nullptr);
+    g_signal_connect(drop, "drag-motion", G_CALLBACK(FileDrop::Copy), nullptr);
     g_signal_connect(drop, "drop",
-                     G_CALLBACK(+[](GtkDropTarget*, const GValue* value, double x, double y, gpointer self) -> gboolean {
-                         if (!G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) return FALSE;
-                         std::vector<std::string> paths;
-                         GSList* files = gdk_file_list_get_files(static_cast<GdkFileList*>(g_value_get_boxed(value)));
-                         for (GSList* item = files; item; item = item->next) {
-                             if (char* path = g_file_get_path(G_FILE(item->data))) {
-                                 paths.emplace_back(path);
-                                 g_free(path);
-                             }
-                         }
-                         g_slist_free(files);
-                         ReportDrop(static_cast<Host*>(self)->Events(), std::move(paths), int(x), int(y));
+                     G_CALLBACK(+[](GtkDropTargetAsync* target, GdkDrop* d, double x, double y, gpointer self) -> gboolean {
+                         GtkWidget* widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(target));
+                         FileDrop::Start(widget, &static_cast<Host*>(self)->Events(), d, int(x), int(y));
                          return TRUE;
                      }),
                      host);
