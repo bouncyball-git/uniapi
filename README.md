@@ -318,7 +318,7 @@ but slower (about 3 s per megabyte) and uncompressed.
 
 *API guide: [CMake: `uniapi_install()`](https://bouncyball-git.github.io/uniapi/doc/api.html#ref-cmake)*
 
-`uniapi_install(<target> [DESTINATION <dir>] [NAME <name>] [ICON <file.svg|file.png>] [COMMENT <text>] [CATEGORIES <name>...] [BUNDLE_ID <id>] [VERSION <v>] [COPYRIGHT <text>] [FILE_TYPES <ext>... [FILE_TYPE_NAME <text>] [FILE_TYPE_ID <uti>] [FILE_TYPE_MIME <type>]])`
+`uniapi_install(<target> [DESTINATION <dir>] [NAME <name>] [ICON <file.svg|file.png>] [COMMENT <text>] [CATEGORIES <name>...] [BUNDLE_ID <id>] [VERSION <v>] [COPYRIGHT <text>] [FILE_TYPES <ext>... [FILE_TYPE_NAME <text>] [FILE_TYPE_ID <uti>] [FILE_TYPE_MIME <type>]] [MIME_TYPES <type>...])`
 installs an app so it runs from wherever it is installed (`cmake --install build --prefix
 <prefix>`):
 
@@ -364,6 +364,12 @@ Installing to `~/.local`, `/usr/local` or `/usr` without `DESTDIR` also brings t
 lists up to date (`update-mime-database`, `update-desktop-database`, where they are installed);
 a package's own hooks do it otherwise. Not with `DESTINATION .` (no desktop entry), nor on
 Windows.
+
+`MIME_TYPES` (Linux) lists MIME types that exist already and that the app opens, by
+shared-mime-info's names: a player's `MIME_TYPES video/mp4 video/x-matroska audio/flac`. The
+desktop entry names the app as a program for them too (`MimeType`, after `FILE_TYPES`' own type
+when both are given; `%F` in `Exec`), and the file manager offers it for those files. Nothing is
+declared, the types being the system's; `update-desktop-database` is run as above.
 
 The web engine's profile (cache, storage) goes to a per-user folder named after the
 executable, which is writable wherever the app is installed: `%LOCALAPPDATA%\<app>` on

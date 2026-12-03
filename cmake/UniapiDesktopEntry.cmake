@@ -9,7 +9,8 @@
 # name the menu shows), UNIAPI_ENTRY_COMMENT (what the app is; no Comment line when empty),
 # UNIAPI_ENTRY_CATEGORIES (the Categories value, each name followed by ";"; Utility; when not
 # set), UNIAPI_ENTRY_MIME (the MIME type of the files the app opens, declared by
-# uniapi_install(); empty: none), UNIAPI_ENTRY_DATADIR (share, relative),
+# uniapi_install(); empty: none), UNIAPI_ENTRY_MIME_TYPES (the existing MIME types it opens
+# too, a list; empty: none), UNIAPI_ENTRY_DATADIR (share, relative),
 # UNIAPI_ENTRY_EXE (the program, relative to the prefix),
 # UNIAPI_ENTRY_FILE (where to write the entry first), UNIAPI_ENTRY_DESTINATION (relative).
 
@@ -31,13 +32,20 @@ set(categories "${UNIAPI_ENTRY_CATEGORIES}")
 if(NOT categories)
     set(categories "Utility;")
 endif()
-# Files of the app's type: the entry says it opens them (MimeType), and takes them as
-# arguments (%F: every file selected, as paths).
+# Files of the app's type and of the existing types it opens: the entry says it opens them
+# (MimeType: the app's own first, each once), and takes them as arguments (%F: every file
+# selected, as paths).
+set(types "")
+list(APPEND types ${UNIAPI_ENTRY_MIME} ${UNIAPI_ENTRY_MIME_TYPES})
+if(types)
+    list(REMOVE_DUPLICATES types)
+endif()
 set(files "")
 set(mime_line "")
-if(NOT "${UNIAPI_ENTRY_MIME}" STREQUAL "")
+if(types)
     set(files " %F")
-    set(mime_line "MimeType=${UNIAPI_ENTRY_MIME};\n")
+    list(JOIN types ";" mime_line)
+    set(mime_line "MimeType=${mime_line};\n")
 endif()
 
 file(WRITE "${UNIAPI_ENTRY_FILE}" "[Desktop Entry]
@@ -53,15 +61,16 @@ file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/${UNIAPI_ENTRY_DESTINATION}" T
 
 # The desktop reads its lists of types and of entries from caches: brought up to date here when
 # the prefix is one it looks in and the files went straight there (no DESTDIR: a package is
-# being put together, and its own hooks do this where it is installed).
-if(NOT "${UNIAPI_ENTRY_MIME}" STREQUAL "" AND "$ENV{DESTDIR}" STREQUAL "")
+# being put together, and its own hooks do this where it is installed). The types' list only
+# for a type of the app's own: the existing ones are in it.
+if(types AND "$ENV{DESTDIR}" STREQUAL "")
     set(prefix "${CMAKE_INSTALL_PREFIX}")
     cmake_path(NORMAL_PATH prefix)
     string(REGEX REPLACE "/+$" "" prefix "${prefix}")
     if(prefix STREQUAL "$ENV{HOME}/.local" OR prefix STREQUAL "/usr/local" OR prefix STREQUAL "/usr")
         set(data "${prefix}/${UNIAPI_ENTRY_DATADIR}")
         find_program(UNIAPI_UPDATE_MIME update-mime-database)
-        if(UNIAPI_UPDATE_MIME)
+        if(UNIAPI_UPDATE_MIME AND NOT "${UNIAPI_ENTRY_MIME}" STREQUAL "")
             execute_process(COMMAND "${UNIAPI_UPDATE_MIME}" "${data}/mime" OUTPUT_QUIET ERROR_QUIET)
         endif()
         find_program(UNIAPI_UPDATE_DESKTOP update-desktop-database)

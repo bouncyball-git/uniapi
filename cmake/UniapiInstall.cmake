@@ -6,7 +6,8 @@
 #                [COMMENT <text>] [CATEGORIES <name>...] [BUNDLE_ID <id>] [VERSION <v>]
 #                [COPYRIGHT <text>]
 #                [FILE_TYPES <ext>... [FILE_TYPE_NAME <text>] [FILE_TYPE_ID <uti>]
-#                                     [FILE_TYPE_MIME <type>]])
+#                                     [FILE_TYPE_MIME <type>]]
+#                [MIME_TYPES <type>...])
 #
 # Installs an app built with uniapi so that it runs from where it is installed
 # (cmake --install <build> --prefix <prefix>):
@@ -53,6 +54,12 @@
 # ~/.local, /usr/local or /usr without DESTDIR; a package's own hooks do it otherwise.
 # Windows: not declared (an installer's work).
 #
+# MIME_TYPES are MIME types that exist already (video/mp4 video/x-matroska: shared-mime-info's
+# names) and that the app opens: a player's, a viewer's. Linux only: the desktop entry names the
+# app as a program for them too (MimeType, after FILE_TYPES' own type when both are given; %F in
+# Exec), so the file manager offers it for those files ("Open with"); nothing is declared, the
+# types being the system's. update-desktop-database is run as above.
+#
 # <dir> defaults to bin (. on macOS); use one folder level (like bin) so ../lib stays inside <prefix>. With
 # DESTINATION . the app is self-contained instead: on Linux the extension goes to
 # uniapi-webext/ next to the executable, and there is no desktop entry.
@@ -78,7 +85,18 @@ function(uniapi_install target)
     # folder only; a project that has uniapi as a subfolder calls this from its own.
     include(GNUInstallDirs)
     cmake_parse_arguments(ARG "" "DESTINATION;NAME;ICON;BUNDLE_ID;VERSION;COMMENT;COPYRIGHT;FILE_TYPE_NAME;FILE_TYPE_ID;FILE_TYPE_MIME"
-                          "CATEGORIES;FILE_TYPES" ${ARGN})
+                          "CATEGORIES;FILE_TYPES;MIME_TYPES" ${ARGN})
+    # The existing MIME types the app opens (Linux): checked on every platform, as CATEGORIES are.
+    set(mime_types "")
+    foreach(type IN LISTS ARG_MIME_TYPES)
+        if(NOT type MATCHES "^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$")
+            message(FATAL_ERROR "uniapi_install(${target}): MIME_TYPES ${type} is not a MIME type (like video/mp4)")
+        endif()
+        list(APPEND mime_types "${type}")
+    endforeach()
+    if(mime_types)
+        list(REMOVE_DUPLICATES mime_types)
+    endif()
     # The Linux menu's categories as the entry's value: every name followed by ";".
     set(categories "")
     foreach(category IN LISTS ARG_CATEGORIES)
@@ -116,14 +134,14 @@ function(uniapi_install target)
         if(NOT ARG_DESTINATION STREQUAL ".")
             _uniapi_install_desktop_entry("${name}" "${ARG_DESTINATION}" "${ARG_NAME}" "${ARG_ICON}" "${ARG_COMMENT}"
                                           "${categories}" "${ARG_FILE_TYPES}" "${ARG_FILE_TYPE_NAME}"
-                                          "${ARG_FILE_TYPE_MIME}")
+                                          "${ARG_FILE_TYPE_MIME}" "${mime_types}")
         endif()
     endif()
 endfunction()
 
 # The desktop entry and its icon (Linux).
 function(_uniapi_install_desktop_entry name destination display_name icon comment categories
-                                       file_types file_type_name file_type_mime)
+                                       file_types file_type_name file_type_mime mime_types)
     if(NOT display_name)
         set(display_name "${name}")
     endif()
@@ -189,6 +207,7 @@ set(UNIAPI_ENTRY_TITLE [[${display_name}]])
 set(UNIAPI_ENTRY_COMMENT [[${comment}]])
 set(UNIAPI_ENTRY_CATEGORIES [[${categories}]])
 set(UNIAPI_ENTRY_MIME [[${mime}]])
+set(UNIAPI_ENTRY_MIME_TYPES [[${mime_types}]])
 set(UNIAPI_ENTRY_DATADIR [[${CMAKE_INSTALL_DATADIR}]])
 set(UNIAPI_ENTRY_EXE [[${destination}/${name}]])
 set(UNIAPI_ENTRY_FILE [[${CMAKE_CURRENT_BINARY_DIR}/uniapi-desktop/${name}.desktop]])
