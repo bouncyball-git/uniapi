@@ -82,8 +82,10 @@ it; in a copy of the repository, open the file in a browser). Each part of
 ## Requirements (macOS)
 
 - macOS 14 (Sonoma) or newer, on Apple silicon or Intel. WKWebView is part of the system.
-- Xcode's Command Line Tools (`xcode-select --install`; the full Xcode isn't needed), CMake and
-  Ninja (e.g. `brew install cmake ninja`).
+- Xcode's Command Line Tools (`xcode-select --install`; the full Xcode isn't needed), and CMake:
+  CMake.app from [cmake.org](https://cmake.org/download/) with its `Contents/bin` on the PATH, or
+  `brew install cmake`, or `sudo port install cmake`. Ninja isn't needed: CMake uses make, from the
+  Command Line Tools (Ninja is used when it is installed).
 - Internet access the first time you configure: CMake downloads nlohmann/json.
 - No shared memory: WKWebView has no public way to hand a page outside memory, so streams
   always fetch their slots from the app. The fetch path is fast on macOS (about 4.7 GB/s, more
