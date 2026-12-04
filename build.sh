@@ -24,7 +24,8 @@
 #              project builds, also under old program names. Linux: ~/.local/share/<program>
 #              and ~/.cache/<program> (XDG_DATA_HOME, XDG_CACHE_HOME if set). macOS:
 #              ~/Library/WebKit/<program> and ~/Library/Caches/<program>, and the same for
-#              org.uniapi.<program> (the installed .app's). It lists them and asks first (--yes
+#              the installed .app's bundle identifier, org.uniapi.<program> with each _ as -
+#              (org.uniapi.uniapi-logo). It lists them and asks first (--yes
 #              doesn't ask). A folder holding anything WebKit doesn't create is skipped: it may
 #              be another app's. Each program makes a fresh profile when
 #              it next starts.
@@ -56,10 +57,15 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 manifest_name="uniapi-install-manifest.txt"
-# The programs this project builds, whose profiles clean-profiles removes.
-programs=(hello hello_c uniapi_stream uniapi_notify uniapi_tray uniapi_logo uniapi_test
+# The programs this project builds, whose profiles clean-profiles removes, then old names:
+# uniapi_selftest and uniapi_api_test (now uniapi_test), uniapi_c_api_test (uniapi_test_c),
+# NativeZeroCopyApp (uniapi_stream) and logo (uniapi_logo).
+programs=(hello hello_c uniapi_stream uniapi_pagestream uniapi_notify uniapi_tray uniapi_underlay uniapi_logo uniapi_test
           uniapi_test_c uniapi_windows_test uniapi_lifecycle_test uniapi_desktop_test uniapi_placement_test uniapi_tray_test uniapi_strict_test uniapi_modal_test
-          uniapi_checker uniapi_checker_c)
+          uniapi_pagetopage_test uniapi_underlay_test uniapi_latency
+          uniapi_checker uniapi_checker_c
+          uniapi_selftest uniapi_api_test uniapi_c_api_test
+          NativeZeroCopyApp logo)
 # What WebKitGTK puts in a profile's data and cache folders; a folder with anything else is
 # left alone.
 webkit_names=(WebKitCache CacheStorage applications offlineapps localstorage databases storage
@@ -221,11 +227,13 @@ do_uninstall() {
 do_clean_profiles() {
     local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     local cache_home="${XDG_CACHE_HOME:-$HOME/.cache}"
-    local name dir entry found=() foreign candidates
+    local name bundle dir entry found=() foreign candidates
     for name in "${programs[@]}"; do
         if [[ $os == macos ]]; then
+            # The installed .app's bundle identifier: uniapi_install() makes each _ a -.
+            bundle="org.uniapi.${name//_/-}"
             candidates=("$HOME/Library/WebKit/$name" "$HOME/Library/Caches/$name"
-                        "$HOME/Library/WebKit/org.uniapi.$name" "$HOME/Library/Caches/org.uniapi.$name")
+                        "$HOME/Library/WebKit/$bundle" "$HOME/Library/Caches/$bundle")
         else
             candidates=("$data_home/$name" "$cache_home/$name")
         fi

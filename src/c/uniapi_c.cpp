@@ -137,6 +137,16 @@ std::function<bool(uniapi::CloseReason)> CloseHandler(uniapi_close_handler handl
     };
 }
 
+// A dialog's file filters. (Out here, not in the extern "C" block below: there it would have C
+// linkage, which Clang warns about for a function that returns a C++ type.)
+std::vector<uniapi::FileFilter> Filters(const uniapi_dialog_options& options) {
+    std::vector<uniapi::FileFilter> filters;
+    for (int i = 0; options.filters && i < options.filter_count; ++i) {
+        filters.push_back({Str(options.filters[i].name), Str(options.filters[i].pattern)});
+    }
+    return filters;
+}
+
 }  // namespace
 
 extern "C" {
@@ -615,18 +625,6 @@ char** uniapi_open_file_dialog(uniapi_app* app, const char* title, const char* f
         return paths.empty() ? nullptr : DupList(paths);
     });
 }
-
-namespace {
-
-std::vector<uniapi::FileFilter> Filters(const uniapi_dialog_options& options) {
-    std::vector<uniapi::FileFilter> filters;
-    for (int i = 0; options.filters && i < options.filter_count; ++i) {
-        filters.push_back({Str(options.filters[i].name), Str(options.filters[i].pattern)});
-    }
-    return filters;
-}
-
-}  // namespace
 
 char* uniapi_save_file_dialog_with(uniapi_app* app, const uniapi_dialog_options* given) {
     return Guard<char*>(nullptr, [&]() -> char* {

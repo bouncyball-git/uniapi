@@ -107,10 +107,13 @@ app.expose({
         return [innerWidth, innerHeight];
     },
     // Whether the page fills the screen (it may take the window manager a moment), up to 3 s.
+    // Its whole width; in height at least the screen's available part: macOS, when set to keep
+    // the menu bar in full screen, puts a full-screen window below it.
     async waitForFullScreen(on) {
-        const full = () => innerWidth >= screen.width && innerHeight >= screen.height;
+        const full = () => innerWidth >= screen.width && innerHeight >= screen.availHeight;
         for (let i = 0; i < 300 && full() !== on; i++) await sleep(10);
-        return { full: full(), width: innerWidth, height: innerHeight, screen: [screen.width, screen.height] };
+        return { full: full(), width: innerWidth, height: innerHeight,
+                 screen: [screen.width, screen.height], available: [screen.availWidth, screen.availHeight] };
     },
 
     // Called at the end with every check C recorded (see finish() in main.c).

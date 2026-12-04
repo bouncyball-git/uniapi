@@ -200,9 +200,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_include_directories(uniapi_embed_tool PRIVATE "${miniz_SOURCE_DIR}")
     target_compile_definitions(uniapi_embed_tool PRIVATE MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO MINIZ_NO_TIME
                                MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
-    # Built optimized whatever the build type: it runs at every embed.
+    # Built optimized whatever the build type: it runs at every embed. (MSVC: not in Debug, whose
+    # run-time checks, /RTC1, refuse /O2.)
     if(MSVC)
-        target_compile_options(uniapi_embed_tool PRIVATE /O2)
+        target_compile_options(uniapi_embed_tool PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2>)
     else()
         target_compile_options(uniapi_embed_tool PRIVATE -O2)
     endif()

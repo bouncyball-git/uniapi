@@ -85,10 +85,14 @@ if (-not $Prefix) { $Prefix = Join-Path $Root 'install' }
 $BuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir)
 $Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix).TrimEnd('\')
 $ManifestName = 'uniapi-install-manifest.txt'
-# The programs this project builds, whose profiles clean-profiles removes.
-$Programs = 'hello', 'hello_c', 'uniapi_stream', 'uniapi_notify', 'uniapi_tray', 'uniapi_logo', 'uniapi_test',
+# The programs this project builds, whose profiles clean-profiles removes, then old names:
+# uniapi_selftest and uniapi_api_test (now uniapi_test), uniapi_c_api_test (uniapi_test_c),
+# NativeZeroCopyApp (uniapi_stream) and logo (uniapi_logo).
+$Programs = 'hello', 'hello_c', 'uniapi_stream', 'uniapi_pagestream', 'uniapi_underlay', 'uniapi_notify', 'uniapi_tray', 'uniapi_logo', 'uniapi_test',
             'uniapi_test_c', 'uniapi_windows_test', 'uniapi_lifecycle_test', 'uniapi_desktop_test', 'uniapi_placement_test', 'uniapi_tray_test', 'uniapi_strict_test', 'uniapi_modal_test',
-            'uniapi_checker', 'uniapi_checker_c'
+            'uniapi_pagetopage_test', 'uniapi_underlay_test', 'uniapi_latency', 'uniapi_checker', 'uniapi_checker_c',
+            'uniapi_selftest', 'uniapi_api_test', 'uniapi_c_api_test',
+            'NativeZeroCopyApp', 'logo'
 
 function Step([string] $text) { Write-Host "==> $text" -ForegroundColor Cyan }
 
@@ -201,7 +205,20 @@ function Invoke-Uninstall {
 
 function Invoke-CleanProfiles {
     $found = @()
-    $candidates = @($Programs | ForEach-Object { Join-Path $env:LOCALAPPDATA $_ })
+    # The programs named above, the tutorial's (examples\tutorial\<step>, and <step>_c in C) and
+    # every program in the build folder, so that one added later is found too. Not the helper and
+    # the embed tool, which have no web view.
+    $names = @($Programs)
+    $tutorial = Join-Path $Root 'examples\tutorial'
+    if (Test-Path -LiteralPath $tutorial) {
+        $names += @(Get-ChildItem -LiteralPath $tutorial -Directory | ForEach-Object { $_.Name; "$($_.Name)_c" })
+    }
+    if (Test-Path -LiteralPath $BuildDir) {
+        $names += @(Get-ChildItem -LiteralPath $BuildDir -Recurse -File -Filter *.exe |
+            Where-Object { $_.FullName -notmatch '\\(_deps|CMakeFiles)\\' } | ForEach-Object BaseName)
+    }
+    $names = @($names | Where-Object { $_ -notin 'uniapi', 'uniapi_embed_tool' } | Sort-Object -Unique)
+    $candidates = @($names | ForEach-Object { Join-Path $env:LOCALAPPDATA $_ })
     # The old place, next to the programs (WebView2's default until 2026-11-03).
     if (Test-Path -LiteralPath $BuildDir) {
         $candidates += @(Get-ChildItem -LiteralPath $BuildDir -Directory -Filter '*.exe.WebView2' | ForEach-Object FullName)
