@@ -183,6 +183,27 @@ static void make_bytes(void* user, const char* args, const uniapi_bytes* bytes, 
     uniapi_free(json);
 }
 
+/* The same through uniapi_shared_bytes: filled in place, sent without a copy. */
+static void make_shared_bytes(void* user, const char* args, const uniapi_bytes* bytes, uniapi_reply* reply) {
+    double size = 0, seed = 0;
+    unsigned char* data = NULL;
+    size_t i;
+    char* json;
+    (void)user;
+    (void)bytes;
+    uniapi_json_get_number(args, "/0", &size);
+    uniapi_json_get_number(args, "/1", &seed);
+    if (size < 0) size = 0;
+    json = uniapi_shared_bytes(app, (size_t)size, &data);
+    if (!json) {
+        uniapi_reply_reject(reply, uniapi_last_error());
+        return;
+    }
+    for (i = 0; data && i < (size_t)size; ++i) data[i] = pattern_byte((int)seed, i);
+    uniapi_reply_resolve(reply, json);
+    uniapi_free(json);
+}
+
 static void bad_json(void* user, const char* args, const uniapi_bytes* bytes, uniapi_reply* reply) {
     (void)user;
     (void)args;
@@ -599,10 +620,27 @@ static void next(void) {
     case 4: {
         const unsigned char four[4] = {1, 2, 3, 4};
         char* placeholder = uniapi_bytes_json(four, sizeof four);
-        char args[256];
-        snprintf(args, sizeof args, "[%s]", placeholder);
+        unsigned char* data = NULL;
+        char* shared_json = uniapi_shared_bytes(app, 5000, &data); /* sent along, unread */
+        uniapi_transfer_pool_info pool;
+        char args[512];
+        char detail[160];
+        const int got = uniapi_transfer_pool(app, &pool);
+        snprintf(detail, sizeof detail, "regions %u (free %u), %u bytes, page holds %u", (unsigned)pool.regions,
+                 (unsigned)pool.free_regions, (unsigned)pool.bytes, (unsigned)pool.page_holds);
+        if (data) memset(data, 9, 5000);
+        if (uniapi_shared_memory(app)) {
+            check("uniapi_transfer_pool: the memory of uniapi_shared_bytes, held until sent",
+                  got && pool.regions >= 1 && pool.regions > pool.free_regions && pool.bytes >= 5000, detail);
+        } else {
+            check("uniapi_transfer_pool: no shared memory, an empty pool",
+                  got && pool.regions == 0 && pool.bytes == 0 && pool.page_holds == 0, detail);
+        }
+        check("uniapi_transfer_pool refuses a NULL out", uniapi_transfer_pool(app, NULL) == 0, "");
+        snprintf(args, sizeof args, "[%s, %s]", placeholder, shared_json ? shared_json : "null");
         uniapi_call(app, "jsBytesInfo", args, on_bytes_info, NULL);
         uniapi_free(placeholder);
+        uniapi_free(shared_json);
         break;
     }
     case 5:
@@ -877,6 +915,8 @@ static void checks_before_run(void) {
         check("uniapi_options_init: as many instances as are started (single_instance NULL)",
               defaults.single_instance == NULL, "");
         check("uniapi_options_init: calls not checked strictly (strict_calls 0)", defaults.strict_calls == 0, "");
+        check("uniapi_options_init: the transfer pool's defaults (1 GiB, 10000 ms)",
+              defaults.shared_transfer_pool == ((size_t)1 << 30) && defaults.shared_transfer_idle_ms == 10000, "");
         check("uniapi_options_init: the developer tools off (dev_tools 0)", defaults.dev_tools == 0, "");
         check("uniapi_options_init: the engine's right-click menu in full (context_menu 1)", defaults.context_menu == 1, "");
         check("uniapi_options_init: no maximum size, the system's background (max_width/max_height 0, background_color NULL)",
@@ -929,6 +969,7 @@ int main(void) {
     uniapi_expose(app, "later", later, NULL);
     uniapi_expose(app, "bytesInfo", bytes_info, NULL);
     uniapi_expose(app, "makeBytes", make_bytes, NULL);
+    uniapi_expose(app, "makeSharedBytes", make_shared_bytes, NULL);
     uniapi_expose(app, "badJson", bad_json, NULL);
     uniapi_on(app, "pong", on_pong, NULL);
     uniapi_on_connect(app, on_connect, NULL);

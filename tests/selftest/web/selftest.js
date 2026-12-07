@@ -17,6 +17,9 @@ const app = uniapi.connect(regions ? { page: 'selftest', _dropRegions: regions, 
 const earlyCall = app.native.connectedWhenCalled();
 
 const held = [];  // resolvers of stream handlers that keep their slot until releaseHeld()
+const heldBytes = [];  // values from C++ kept until the page goes (jsHoldBytes)
+let floods = 0;  // C++'s "flood" events: values on their way as the page reloads
+app.on('flood', () => { floods++; });
 const stats = { frames: 0, bad: 0, problems: [] };
 
 const patternByte = (seed, i) => (seed + i * 31) & 0xff;  // main.cpp writes the same pattern
@@ -90,8 +93,18 @@ app.expose({
         for (let k = 0; k < frames; k++) calls.push(app.native.takeBytes(buffer));
         await Promise.all(calls);
         const bytesMs = performance.now() - start;
-        // (with shared memory nothing is copied: the sink's time is handing slots over and back)
-        return { sink: +(sinkMs / frames).toFixed(2), bytes: +(bytesMs / frames).toFixed(2), shared: sink.shared };
+        const out = await app.sharedBuffer(size);
+        start = performance.now();
+        calls.length = 0;
+        for (let k = 0; k < frames; k++) calls.push(app.native.takeBytes(out));
+        await Promise.all(calls);
+        const sharedMs = performance.now() - start;
+        app.release(out);
+        // (with shared memory the sink and sharedBuffer copy nothing: their time is handing memory
+        // over and back; the Bytes are copied once into shared memory, or uploaded without it)
+        return { sink: +(sinkMs / frames).toFixed(2), bytes: +(bytesMs / frames).toFixed(2),
+                 sharedBuffer: +(sharedMs / frames).toFixed(2), shared: sink.shared,
+                 transfers: app.capabilities.sharedMemory };
     },
 });
 
@@ -231,6 +244,42 @@ app.expose({
 
     jsBytesInfo: (bytes) => ({ isBytes: bytes instanceof Uint8Array, ...info(bytes) }),
     jsMakeBytes: (size, seed) => pattern(size, seed),
+    // The transfer pool (main.cpp: the reload with values on their way, the memory given back).
+    jsHoldBytes(...values) {
+        heldBytes.push(...values);
+        return values.length;
+    },
+    jsBytesInfoReleased(bytes) {
+        const result = info(bytes);
+        app.release(bytes);
+        return result;
+    },
+    jsTransfers: () => app._transfers(),
+    // Values both ways, each given back when done: only idle memory is left in the pool.
+    async poolRoundTrip() {
+        const out = await app.sharedBuffer(65536);
+        out.fill(4);
+        const toCpp = [await app.native.takeBytes(out)];
+        app.release(out);
+        toCpp.push(await app.native.takeBytes(pattern(100000, 6)));
+        const made = await app.native.makeBytes(200000, 7);
+        const madeOk = made.length === 200000 && made.every((b, i) => b === patternByte(7, i));
+        app.release(made);
+        const filled = await app.native.sharedFilled(70000, 8);
+        const filledOk = filled.length === 70000 && filled.every((b) => b === 8);
+        app.release(filled);
+        return { toCpp, made: madeOk, filled: filledOk };
+    },
+    // Calls carrying values to C++ go out, then the page reloads itself before they're answered.
+    // (After this answer: messages to C++ queue behind the values before them, uploads included.)
+    jsReloadMidTraffic() {
+        setTimeout(() => {
+            for (let k = 0; k < 6; k++) app.native.takeBytes(pattern(100000 + k, 30 + k)).catch(() => {});
+            app.sharedBuffer(300000).then((out) => app.native.takeBytes(out)).catch(() => {});
+            setTimeout(() => location.reload(), 30);
+        }, 0);
+        return true;
+    },
     binLog: () => binLog,
 
     // Called at the end (on the reloaded page) with every check C++ recorded.
@@ -382,6 +431,97 @@ async function runTests() {
                       (b) => (b instanceof Uint8Array && b.length === 10 && b.every((x) => x === 7) ? '' : `got ${b}`));
     await expectBytes('bytes make the round trip page -> C++ -> page', n.echoBytes(small),
                       (b) => matches(b, 1000, 7));
+
+    // Binary data in shared memory (each window's transfer pool), both ways: copied once, or not
+    // at all where it was made there (sharedBuffer, SharedBytes). Without shared memory the same
+    // calls work through uploads and downloads, with copies.
+    const shared = app.capabilities.sharedMemory;
+    const within = (promise, ms) => Promise.race([promise.then(() => true), sleep(ms).then(() => false)]);
+    const out = await app.sharedBuffer(1000);
+    check('sharedBuffer() gives a Uint8Array of the size asked', out instanceof Uint8Array && out.length === 1000,
+          String(out && out.length));
+    out.set(pattern(1000, 21));
+    await expectValue('a sharedBuffer() arrives as uniapi::Bytes', n.bytesInfo(out), info(out));
+    let returnedAtOnce = false;
+    app.returned(out).then(() => { returnedAtOnce = true; });
+    await Promise.resolve();
+    check('C++ let go of a call\'s binary arguments before its answer (returned() at once)', returnedAtOnce,
+          'still lent after the answer');
+    await expectValue('C++ keeps a sharedBuffer() past its call', n.keepBytes(out), 1000);
+    out[0] = 99;
+    await expectValue(shared ? 'C++ reads the sharedBuffer() itself, no copy (it sees the page write into it)'
+                             : 'without shared memory C++ reads a copy', n.keptByte(0), shared ? 99 : patternByte(21, 0));
+    let back = false;
+    const returned = app.returned(out).then(() => { back = true; });
+    await sleep(50);
+    check('returned() waits while C++ keeps it', !shared || !back, 'resolved while C++ held it');
+    await n.dropKept();
+    check('returned() resolves once C++ let go', await within(returned, 2000), 'not within 2 s');
+    // A value C++ sends back where it came from memory the page writes into (a lease of the
+    // library's, a sharedBuffer()): what the page writes there next mustn't change it.
+    const echoed = await n.echoBytes(pattern(1000, 24));
+    await n.bytesInfo(pattern(1000, 25));
+    check('a value C++ sends back keeps its bytes when the page sends the next one', !matches(echoed, 1000, 24),
+          matches(echoed, 1000, 24));
+    const mine = await app.sharedBuffer(1000);
+    mine.set(pattern(1000, 26));
+    const mineBack = await n.echoBytes(mine);
+    await app.returned(mine);
+    mine.set(pattern(1000, 27));
+    check('a sharedBuffer() C++ sends back keeps its bytes when the page writes the sharedBuffer again',
+          !matches(mineBack, 1000, 26), matches(mineBack, 1000, 26));
+    app.release(mine);
+    const plain = pattern(64, 22);
+    await n.keepBytes(plain);
+    plain[0] = 99;
+    await expectValue("the page's own Uint8Array is copied: C++ doesn't see what the page writes after",
+                      n.keptByte(0), patternByte(22, 0));
+    await n.dropKept();
+    try {
+        const from = await n.sharedOut(4096, 23);
+        check('a SharedBytes arrives as a Uint8Array', !matches(from, 4096, 23), matches(from, 4096, 23));
+        from[1] = 77;
+        await expectValue(shared ? "the page's Uint8Array is the SharedBytes itself, no copy (C++ sees the page write)"
+                                 : 'without shared memory the page has a copy', n.sharedOutByte(1),
+                          shared ? 77 : patternByte(23, 1));
+        await expectValue(shared ? 'passed back, it reaches C++ as that same memory' : 'passed back, it reaches C++ (a copy)',
+                          n.isSharedOut(from), shared);
+        check(shared ? 'app.release() lets go of a Uint8Array from C++' : 'app.release() has nothing to let go of',
+              app.release(from) === shared, `release() gave ${!shared}`);
+    } catch (err) {
+        check('a SharedBytes arrives as a Uint8Array', false, `rejected: ${err.message}`);
+    }
+    await n.dropSharedOut();
+    check("app.release() is false for memory of the page's own", app.release(new Uint8Array(8)) === false, 'true');
+    const again = await app.sharedBuffer(1000);
+    check('sharedBuffer() after release() and returned()', again.length === 1000, String(again.length));
+    app.release(again);
+    if (shared) {
+        // 256 MiB each way; on Windows the browser process must hardly grow (it took 19 times an
+        // upload and 5 times a download).
+        const mark = await n.memMark();
+        const huge = await app.sharedBuffer(256 << 20);
+        huge.fill(5);
+        await expectValue('256 MiB in a sharedBuffer() reach C++', n.bytesAll(huge, 5), { size: 256 << 20, all: true });
+        app.release(huge);
+        let copied = new Uint8Array(256 << 20).fill(6);
+        await expectValue("256 MiB of the page's own reach C++ (copied once)", n.bytesAll(copied, 6), { size: 256 << 20, all: true });
+        copied = null;
+        const all = (bytes, value) => {
+            if (!(bytes instanceof Uint8Array) || bytes.length !== 256 << 20) return `length ${bytes && bytes.length}`;
+            for (let i = 0; i < bytes.length; i += 4093) if (bytes[i] !== value) return `byte ${i} is ${bytes[i]}`;
+            return bytes[bytes.length - 1] === value ? '' : 'the last byte differs';
+        };
+        let made = await n.makeFilled(256 << 20, 8);
+        check('256 MiB of a Bytes reach the page (copied once)', !all(made, 8), all(made, 8));
+        app.release(made);
+        made = await n.sharedFilled(256 << 20, 9);
+        check('256 MiB of a SharedBytes reach the page', !all(made, 9), all(made, 9));
+        app.release(made);
+        made = null;
+        const grew = (await n.memPeak()) - mark;
+        if (mark >= 0) check('the browser process grows under 64 MiB for those 256 MiB values', grew < 64, `${grew.toFixed(0)} MiB`);
+    }
 
     // C++ functions written as coroutines (uniapi::Task, C++20).
     await expectValue('an exposed coroutine answers when it finishes', n.coroAdd(2, 3), 5);

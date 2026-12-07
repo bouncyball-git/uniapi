@@ -44,6 +44,16 @@
 <div id="pad">click here<div id="bar"></div></div>
 <table id="clicks"><tr><th></th><th>clicks</th><th>median</th><th>min</th><th>max</th></tr></table>
 
+<h2>3. Binary data</h2>
+<p class="dim">With --binary, by itself. Median milliseconds of a value's round trip (sent, received, answered);
+    in brackets the browser process's growth at its highest, in MiB (Windows). A call's value: copied once
+    (into shared memory, or uploaded and downloaded without it), or none (app.sharedBuffer, App::sharedBytes);
+    the page releases what it gets. Sinks and streams: copied, the sender copies the value into the slot; in
+    place, it was made there.</p>
+<table id="binary"><tr><th></th><th>call to C++ copied</th><th>call to C++ sharedBuffer</th>
+    <th>call to page copied</th><th>call to page sharedBytes</th><th>sink made</th><th>sink copied</th>
+    <th>sink in place</th><th>stream made</th><th>stream copied</th><th>stream in place</th></tr></table>
+
 <script src="/uniapi/uniapi.js"></script>
 <script>
 'use strict';
@@ -149,7 +159,111 @@ $('#pad').addEventListener('pointerdown', async (event) => {
 });
 showClicks();
 
-app.ready.then(messages);
+// --- 3. Binary data (--binary) ---------------------------------------------------------------
+
+const KiB = 1024;
+const MiB = 1024 * KiB;
+const sizeName = (n) => (n >= MiB ? `${n / MiB} MiB` : n >= KiB ? `${n / KiB} KiB` : `${n} B`);
+const SIZES = [16, 256, 4 * KiB, 64 * KiB, MiB, 16 * MiB, 64 * MiB, 256 * MiB, 768 * MiB];
+// (without shared memory: an upload of 512 MiB ended WebView2's browser process, out of memory:
+// not tried past this)
+const UPLOAD_MAX = 256 * MiB;
+const repsFor = (n) => (n <= 64 * KiB ? 20 : n <= MiB ? 10 : n <= 16 * MiB ? 5 : 3);
+
+// The sink's "got" event and the stream's values: each wakes what waits for it.
+let got = null;
+app.on('got', () => {
+    const wake = got;
+    got = null;
+    if (wake) wake();
+});
+let arrived = null;
+app.stream('binout', (bytes) => {
+    const wake = arrived;
+    arrived = null;
+    if (wake) wake(bytes.byteLength);
+});
+
+// The median time of `reps` runs, and how much the browser process grew at its highest (MiB;
+// null where it isn't measured).
+async function timed(reps, run) {
+    const times = [];
+    const base = await app.native.memMark();
+    for (let i = 0; i < reps; i++) {
+        const t0 = performance.now();
+        await run();
+        times.push(performance.now() - t0);
+    }
+    const peak = await app.native.memPeak();
+    return { ms: median(times), grew: base === null ? null : Math.max(0, peak - base) };
+}
+
+async function binary() {
+    const setup = await app.native.setup();
+    const shared = `shared memory: ${setup.sharedMemory ? 'yes' : 'no'}`;
+    $('#setup').textContent = shared;
+    const lines = [`uniapi latency: binary data (${shared}); median ms of a round trip, the browser process's growth (MiB)`];
+    const text = (r) => (r === null ? '–' : `${r.ms < 10 ? r.ms.toFixed(2) : r.ms.toFixed(0)}${r.grew === null ? '' : ` (+${r.grew.toFixed(0)})`}`);
+    const made = (v) => `${v < 10 ? v.toFixed(2) : v.toFixed(0)}`;
+    for (const n of SIZES) {
+        const reps = repsFor(n);
+        const data = new Uint8Array(n).fill(3);
+        const uploads = !setup.sharedMemory && n > UPLOAD_MAX;
+        const callCopied = uploads ? null : await timed(reps, () => app.native.take(data));
+        const out = await app.sharedBuffer(n);
+        out.fill(3);
+        const callShared = uploads ? null : await timed(reps, () => app.native.take(out));
+        app.release(out);
+        await app.native.prepare(n);
+        const answerCopied = await timed(reps, async () => app.release(await app.native.make(n)));
+        const answerShared = await timed(reps, async () => app.release(await app.native.makeShared(n)));
+
+        // Page to C++: a sink of n made, until the page has its slot; then values.
+        let t0 = performance.now();
+        await app.native.makeSink(n);  // (the sink's message comes before this answer)
+        const sink = app.sink('bin');
+        let slot = await sink.acquire();
+        const sinkMade = performance.now() - t0;
+        const toCpp = (copy) => async () => {
+            if (copy) new Uint8Array(slot.buffer, 0, n).set(data);
+            const back = new Promise((resolve) => { got = resolve; });
+            sink.publish(slot, n);
+            await back;
+            slot = await sink.acquire();
+        };
+        const toCppCopied = await timed(reps, toCpp(true));
+        const toCppInPlace = await timed(reps, toCpp(false));
+
+        // C++ to page: a stream of n made, until its first value is here; then values.
+        const toPage = (copy) => async () => {
+            const back = new Promise((resolve) => { arrived = resolve; });
+            if (!(await app.native.sendStream(n, copy))) throw new Error('no free stream slot');
+            await back;
+        };
+        t0 = performance.now();
+        await app.native.makeStream(n);
+        await toPage(false)();
+        const streamMade = performance.now() - t0;
+        const toPageCopied = await timed(reps, toPage(true));
+        const toPageInPlace = await timed(reps, toPage(false));
+
+        const cells = [sizeName(n), text(callCopied), text(callShared), text(answerCopied), text(answerShared),
+            made(sinkMade), text(toCppCopied), text(toCppInPlace), made(streamMade), text(toPageCopied), text(toPageInPlace)];
+        const row = $('#binary').insertRow();
+        for (const cell of cells) row.insertCell().textContent = cell;
+        lines.push(`  ${sizeName(n)} (${reps} runs): call to C++ copied ${cells[1]}, sharedBuffer ${cells[2]}; `
+            + `to page copied ${cells[3]}, sharedBytes ${cells[4]}; sink made ${cells[5]}, copied ${cells[6]}, `
+            + `in place ${cells[7]}; stream made ${cells[8]}, copied ${cells[9]}, in place ${cells[10]}`);
+        await app.native.forget();
+        await sleep(n >= 64 * MiB ? 3000 : 50);  // (the browser process gives its memory back)
+    }
+    await app.native.makeSink(64 * KiB);
+    await app.native.makeStream(64 * KiB);
+    await app.native.print(lines.join('\n'));
+    await app.native.done();
+}
+
+app.ready.then(async () => ((await app.native.setup()).binary ? binary() : messages()));
 </script>
 </body>
 </html>

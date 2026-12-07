@@ -51,6 +51,13 @@ app.ready.then(async () => {
         const made = await app.native.makeBytes(500);
         report.madeBytes = made.length;
         report.madeFirst = made[0];
+        // Through this window's own shared memory where it has some: a value from C++ is then
+        // memory to give back (release() true), and a sharedBuffer() reaches C++ too.
+        report.madeShared = app.release(made);
+        const out = await app.sharedBuffer(2000);
+        out.fill(5);
+        report.sharedLen = await app.native.bytesLen(out);
+        report.sharedMemory = app.capabilities.sharedMemory;
     } catch (error) {
         report.error = String(error && error.message || error);
     }

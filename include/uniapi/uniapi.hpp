@@ -150,9 +150,19 @@ struct AppOptions {
     // loaded, so WebKit's slow first start doesn't count). On Linux the window itself shows
     // early with its page hidden, except GTK 3 on X11 with a compositor (wholly transparent).
     bool showWhenReady = false;
-    // Use zero-copy shared memory for streams where the platform supports it. When false,
-    // or when it isn't supported, streams fall back to the page fetching the bytes.
+    // Use zero-copy shared memory for streams, sinks and binary values (Bytes) where the
+    // platform supports it (Windows, Linux). When false, or when it isn't supported, streams fall
+    // back to the page fetching the bytes, and sinks and binary values to uploads and downloads.
     bool sharedMemory = true;
+    // Binary values (Bytes, SharedBytes; the page's ArrayBuffers) travel in shared memory each
+    // window keeps for its page and reuses: making it is cheap, but memory written for the first
+    // time isn't (a 768 MiB value: 0.24 s, written again: 0.04 s). This much of it, free, is kept
+    // for the next values; a free region unused for 10 s is given back anyway.
+    size_t sharedTransferPool = size_t(1) << 30;  // 1 GiB: a 50 MP float picture (768 MiB) reused
+    // How long a free region of that memory is kept unused before it is given back (the page's
+    // own unused ones, its sharedBuffer() memory, likewise). Longer: a value made every so often
+    // (an export every 30 s) finds its memory written already; shorter: the memory back sooner.
+    std::chrono::milliseconds sharedTransferIdle{10000};
     // Give the window keyboard focus when it opens (and when show() brings it back). False
     // shows it without taking focus from the app you're in, e.g. for automated tests.
     bool activate = true;
@@ -234,6 +244,18 @@ struct Result {
     std::string error;  // the error message otherwise
 };
 
+namespace detail {
+// What keeps a Bytes' memory alive (uniapi's own): a vector, or a region of shared memory.
+class BytesOwner {
+public:
+    virtual ~BytesOwner() = default;
+    // The bytes as a vector: the owner's own, or a copy made on the first call.
+    virtual const std::vector<uint8_t>& vector() const = 0;
+    virtual bool region() const { return false; }  // a region of a window's transfer pool
+};
+struct BytesAccess;  // the library's way to a Bytes' owner (app.cpp)
+}  // namespace detail
+
 // Binary data, in either direction, outside the JSON (no base64). A shared, read-only buffer:
 // cheap to copy, safe to hand to another thread, valid as long as you keep it.
 //
@@ -242,36 +264,94 @@ struct Result {
 // parameter:
 //   app.expose("thumbnail", [](uniapi::Bytes image, int width) { ... });
 // or from JSON with args[0].get<uniapi::Bytes>(), which works until the call is answered (in an
-// event handler or a call's done callback: until it returns).
+// event handler or a call's done callback: until it returns). Where the page has shared memory
+// (Windows, Linux) the Bytes is that memory, not a copy: the page wrote the value there (its
+// library copied it in, or app.sharedBuffer() gave the page that memory to begin with). It is
+// read-only for C++, but not unchangeable: the page could still write into it (its library
+// doesn't; your page's code is yours). The page uses that memory again once no Bytes on it is left.
 //
 // To the page: put a Bytes in any JSON you send (a return value, Reply::resolve, App::call
 // arguments, App::emit data); the page receives a Uint8Array there. Each json(bytes) makes a
-// one-time placeholder: send it once, to the current page (a new page can't fetch it).
+// one-time placeholder: send it once, to the current page (a new page can't receive it). Where
+// the page has shared memory the value is copied once, into shared memory the page reads as it
+// is; one already there (Window::sharedBytes, a Uint8Array from C++ the page passed back) isn't
+// copied at all. A Bytes the page sent from memory it writes into (its library's, a
+// sharedBuffer()) is copied when sent back: the page writes its next values there.
 //   app.expose("thumbnail", [](uniapi::Bytes image, int w) { return uniapi::Bytes(Shrink(image, w)); });
 class Bytes {
 public:
     Bytes() = default;
-    explicit Bytes(std::shared_ptr<const std::vector<uint8_t>> data) : data_(std::move(data)) {}
+    explicit Bytes(std::shared_ptr<const std::vector<uint8_t>> data);  // shares the vector
     explicit Bytes(std::vector<uint8_t> data);  // takes the vector
     Bytes(const void* data, size_t size);       // copies
 
-    const uint8_t* data() const { return data_ ? data_->data() : nullptr; }
-    size_t size() const { return data_ ? data_->size() : 0; }
-    bool empty() const { return size() == 0; }
-    const uint8_t* begin() const { return data(); }
-    const uint8_t* end() const { return data() + size(); }
-    const std::vector<uint8_t>& vector() const;  // the buffer itself (empty if none)
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    const uint8_t* begin() const { return data_; }
+    const uint8_t* end() const { return data_ + size_; }
+    // The bytes as a vector (empty if none): a Bytes made from a vector gives that vector; one in
+    // shared memory gives a copy, made on the first call (the one thing here that copies).
+    const std::vector<uint8_t>& vector() const;
 
 private:
-    friend void to_json(json& value, const Bytes& bytes);
-    std::shared_ptr<const std::vector<uint8_t>> data_;
+    friend struct detail::BytesAccess;
+    friend class SharedBytes;
+    // `size` bytes at `data`, all of what `owner` keeps alive.
+    Bytes(std::shared_ptr<const detail::BytesOwner> owner, const uint8_t* data, size_t size)
+        : owner_(std::move(owner)), data_(owner_ && size ? data : nullptr), size_(data_ ? size : 0) {}
+    std::shared_ptr<const detail::BytesOwner> owner_;
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
 };
 
 // Reads the placeholder the page library puts in place of binary data. Throws if the data is
 // no longer available (the call was answered) or the value isn't binary data from the page.
 void from_json(const json& value, Bytes& bytes);
-// Writes a placeholder the page library turns into a Uint8Array (fetched once, outside the JSON).
+// Writes a placeholder the page library turns into a Uint8Array (outside the JSON).
 void to_json(json& value, const Bytes& bytes);
+
+// A buffer C++ fills and sends to the page without a copy (Window::sharedBytes): where the page
+// has shared memory it is memory the page maps, and the page's Uint8Array is that memory itself.
+// Fill it on any thread, then send it as a Bytes (json(shared), bytes()) in a result, a call's
+// arguments or an event's data. Once sent it is lent: don't write it again (the page may be
+// reading it; and what the page writes into its Uint8Array lands here). Drop it and make another
+// for the next value: the memory goes back to the window's pool once neither C++ (this object, a
+// Bytes on it) nor the page (its Uint8Array) has it, and the next sharedBytes() of about its size
+// is that same memory again. Without shared memory (macOS, AppOptions::sharedMemory false, a page
+// that gave up on it) it is ordinary memory, sent as any Bytes.
+class SharedBytes {
+public:
+    SharedBytes() = default;
+
+    uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    uint8_t* begin() const { return data_; }
+    uint8_t* end() const { return data_ + size_; }
+    Bytes bytes() const { return Bytes(owner_, data_, size_); }  // the same memory, read-only
+    operator Bytes() const { return bytes(); }
+
+private:
+    friend struct detail::BytesAccess;
+    SharedBytes(std::shared_ptr<const detail::BytesOwner> owner, uint8_t* data, size_t size)
+        : owner_(std::move(owner)), data_(owner_ && size ? data : nullptr), size_(data_ ? size : 0) {}
+    std::shared_ptr<const detail::BytesOwner> owner_;
+    uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+};
+
+inline void to_json(json& value, const SharedBytes& bytes) { to_json(value, bytes.bytes()); }
+
+// A window's transfer pool (Window::transferPool): the shared memory its page's binary values
+// travel in, for diagnostics and tests. All zero without shared memory.
+struct TransferPool {
+    size_t regions = 0;      // shared regions it has
+    size_t bytes = 0;        // their size together
+    size_t freeRegions = 0;  // of those, held by neither side: kept for the next values
+    size_t freeBytes = 0;
+    size_t pageHolds = 0;    // handouts the page holds: values from C++, its sharedBuffer() memory
+};
 
 // Answers one call from JavaScript, now or later, from any thread. The first answer wins;
 // answers to a page that has since closed are dropped.
@@ -503,16 +583,19 @@ void invokeWithJson(F& fn, const std::shared_ptr<const void>& keepAlive, const j
         throw std::invalid_argument("expected " + std::to_string(sizeof...(I)) + " argument(s), got " +
                                     std::to_string(given));
     }
-    // Decoded in order (a braced list is), so the first bad argument is the one reported.
-    Args values{decodeArgument<std::tuple_element_t<I, Args>>(args, I, strict)...};
-    (void)values;  // a function without parameters
+    // Decoded in order (a braced list is), so the first bad argument is the one reported. Gone
+    // before the answer: binary arguments in shared memory are the page's again with the answer.
+    std::optional<Args> values{std::in_place, decodeArgument<std::tuple_element_t<I, Args>>(args, I, strict)...};
     if constexpr (std::is_void_v<R>) {
-        fn(std::get<I>(std::move(values))...);
+        fn(std::get<I>(std::move(*values))...);
+        values.reset();
         reply.resolve();
     } else if constexpr (task_traits<R>::value) {
-        task_traits<R>::answer(fn(std::get<I>(std::move(values))...), reply, keepAlive);
+        task_traits<R>::answer(fn(std::get<I>(std::move(*values))...), reply, keepAlive);
     } else {
-        reply.resolve(json(fn(std::get<I>(std::move(values))...)));
+        json result(fn(std::get<I>(std::move(*values))...));
+        values.reset();
+        reply.resolve(std::move(result));
     }
 }
 }  // namespace detail
@@ -603,6 +686,13 @@ public:
     // slots of the old one are dropped. Its names share nothing with streams'. The slots are
     // allocated once the web view exists (shared memory), as a stream's.
     Sink& sink(const std::string& name, size_t slotSize, int slotCount);
+    // A buffer to fill and send to this window's page without a copy (see SharedBytes): shared
+    // memory from the window's pool, which reuses the memory of values the page and C++ are done
+    // with. Throws std::bad_alloc if no memory can be had.
+    SharedBytes sharedBytes(size_t size);
+    // The window's transfer pool now: how much shared memory it has, how much of it is free, and
+    // how many handouts its page holds (see TransferPool).
+    TransferPool transferPool() const;
     // Sends one DOM command list (see dom.hpp). Returns false if no page is connected or the
     // previous lists haven't been applied yet.
     bool sendDom(const std::function<void(DomCommandWriter&)>& write);

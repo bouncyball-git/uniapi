@@ -174,9 +174,10 @@ set_target_properties(uniapi_checker_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMA
 target_link_libraries(uniapi_checker_c PRIVATE uniapi)
 uniapi_embed(uniapi_checker_c checker_c_web "${CMAKE_CURRENT_SOURCE_DIR}/checker_c/web")
 
-# The latency probe: how long messages take between C++ and the page (each way, idle and busy)
-# and how long C++'s answer to a click takes to come back. A measure to run by hand (--exit:
-# the messages part only, printed); not run by ctest.
+# The latency probe: how long messages take between C++ and the page (each way, idle and busy),
+# how long C++'s answer to a click takes to come back, and binary data each way (--binary). A
+# measure to run by hand (--exit: the messages part only, printed; --binary: binary data only,
+# printed); not run by ctest.
 add_executable(uniapi_latency latency/main.cpp)
 uniapi_icon(uniapi_latency)
 set_target_properties(uniapi_latency PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})

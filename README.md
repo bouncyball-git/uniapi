@@ -32,8 +32,9 @@ app.expose({ greet: (who) => console.log('hello ' + who) });
 ```
 
 **Platforms:** Windows (WebView2) and Linux (WebKitGTK), both with zero-copy shared memory
-for streams (C++ to the page) and sinks (the page to C++), and macOS 14+ (WKWebView), where
-streams always use the fetch fallback (which is fast there: see Performance) and sinks upload.
+for streams (C++ to the page), sinks (the page to C++) and binary values in calls and events,
+and macOS 14+ (WKWebView), where streams always use the fetch fallback (which is fast there: see
+Performance) and sinks and binary values upload and download.
 
 **Documentation:** [`doc/api.html`](https://bouncyball-git.github.io/uniapi/doc/api.html) is the full API guide and reference, with
 diagrams of how connections, calls and streams work, published with GitHub Pages (the link opens
@@ -90,7 +91,8 @@ it; in a copy of the repository, open the file in a browser). Each part of
 - No shared memory: WKWebView has no public way to hand a page outside memory, so streams
   always fetch their slots from the app. The fetch path is fast on macOS (about 4.7 GB/s, more
   than the other platforms' shared memory at 1080p). Sinks upload each slot's bytes as the page
-  publishes it (the same C++ API, one copy).
+  publishes it, and binary values in calls are uploaded and downloaded (the same API, one
+  copy).
 - Programs in `build/` are plain executables; run from a terminal they come to the front with
   a Dock icon and menu bar of their own. `uniapi_install()` makes `.app` bundles (see
   [Installing an app](#installing-an-app)). Set `UNIAPI_DEBUG=1` to see the backend's debug
@@ -414,7 +416,10 @@ where it can be driven, `remove()` and the App's end taking them away, the C API
 saying so where the desktop has no tray). Each run opens a window
 (without taking keyboard focus), prints
 every check, and exits with 0 only if all of them pass. The API test (C++20) checks calls in
-both directions, errors, events, binary data both ways, coroutines, streams with
+both directions, errors, events, binary data both ways (through shared memory: copied once, or
+not at all from `app.sharedBuffer` and `SharedBytes`, held and lent, 256 MiB values, the memory
+given back when unused, a reload with values on their way both ways; and the fallback when that
+memory doesn't arrive), coroutines, streams with
 backpressure, replacing a stream, sinks (every byte the page writes checked in C++,
 backpressure, a release from another thread, replacing, a reload, the upload fallback, and a
 speed comparison with `Bytes`), DOM command lists, a page reload and the fallback when
@@ -443,10 +448,16 @@ and this web engine (not run by ctest; there is no pass or fail):
 2. **After a click** (by hand): each click on the pad calls C++, timed from the click itself
    (the input event's own time) until the answer is back; clicks alternate between changing the
    screen and not, and a checkbox animates the page.
+3. **Binary data** (`--binary`, by itself): values from 16 B to 768 MiB each way, as a call's
+   binary argument and answer (copied once, or made in shared memory with `app.sharedBuffer` and
+   `sharedBytes`; without shared memory, uploads and downloads) and through a sink's slot and a
+   stream's, the sender copying the value in or not (made there); how long a slot takes to be
+   made and reach the page; on Windows the web engine's browser process's growth.
 
 The results show on the page and print to the console. `--exit` runs the first part only, prints
-it and closes; `--keep-defer` keeps Chromium's deferral of tasks after an input (see below), to
-compare; `--browser-arguments="..."` passes switches to the web engine.
+it and closes; `--binary` the third, the same way; `--keep-defer` keeps Chromium's deferral of
+tasks after an input (see below), to compare; `--browser-arguments="..."` passes switches to the
+web engine.
 
 Measured on Windows 11 (WebView2, Release): a message takes 0.2-0.4 ms each way, about 0.7 ms
 there and back, idle or with either side busy (a busy side only delays a message that arrives
@@ -907,7 +918,8 @@ clear. Either way, anything captured by reference must still exist when the code
 
 The same library for C99 and for languages with C bindings: opaque handles, callbacks with a
 `void* user`, JSON as text (with small `uniapi_json_*` helpers), binary data through
-`uniapi_bytes`, and errors in `uniapi_last_error()` instead of exceptions. Link `uniapi` as
+`uniapi_bytes` (to the page `uniapi_bytes_json`, or `uniapi_shared_bytes` to fill the page's
+memory itself), and errors in `uniapi_last_error()` instead of exceptions. Link `uniapi` as
 from C++; `examples/hello_c/main.c` is the hello example in C.
 
 ```c
@@ -1022,23 +1034,31 @@ The handler's `bytes` are valid only until it returns; copy what you keep (`byte
 
 ### Binary data in calls and events
 
-*API guide: [Binary data in calls](https://bouncyball-git.github.io/uniapi/doc/api.html#bytes) · [`Bytes`](https://bouncyball-git.github.io/uniapi/doc/api.html#ref-bytes)*
+*API guide: [Binary data in calls](https://bouncyball-git.github.io/uniapi/doc/api.html#bytes) · [Without a copy](https://bouncyball-git.github.io/uniapi/doc/api.html#bytes-shared) · [`Bytes` · `SharedBytes`](https://bouncyball-git.github.io/uniapi/doc/api.html#ref-bytes)*
 
 From the page, pass binary values (`ArrayBuffer`, typed arrays, `DataView`, `Blob`/`File`) to
 `app.native.fn(...)` or `app.emit(...)`, or return them from an exposed function, anywhere in
 the value, e.g. `app.emit('dropped', { name: file.name, data: file })`. Each one travels
-outside the JSON as a POST to the app (no base64), and the message follows once the data has
-arrived; messages still reach C++ in the order they were sent. In C++:
+outside the JSON (no base64): where the page has shared memory (Windows, Linux), the page
+library copies it once into shared memory its window keeps for this, and C++ reads that memory
+as it is; without it (macOS, `AppOptions::sharedMemory = false`, a page whose regions didn't
+arrive) it is POSTed to the app. The message follows once the data is there; messages still
+reach C++ in the order they were sent. In C++:
 
 - a `uniapi::Bytes` parameter takes it directly (`[](uniapi::Bytes data, int width)`);
 - from JSON, `value.get<uniapi::Bytes>()` works until the call is answered, or until an event
   handler (or a `call()`'s `done`) returns;
 - a `Bytes` you keep stays valid: it is a shared, read-only buffer, cheap to copy and safe to
-  hand to another thread (`data()`, `size()`, `begin()`/`end()`, `vector()`).
+  hand to another thread (`data()`, `size()`, `begin()`/`end()`, `vector()`). With shared
+  memory it is the memory the page wrote (read-only for C++, but the page could still change
+  it; its library doesn't), which the page uses again once no `Bytes` on it is left; `vector()`
+  copies it, once.
 
 From C++, put a `uniapi::Bytes` in any JSON you send (a return value, `Reply::resolve`,
-`App::call` arguments, `App::emit` data): the page gets a `Uint8Array` there, fetched once
-before its code sees the message, again in order.
+`App::call` arguments, `App::emit` data): the page gets a `Uint8Array` there before its code
+sees the message, again in order. With shared memory C++ copies the value into the page's
+memory once, and the `Uint8Array` is a view of it, given back when the page drops it (the
+garbage collector) or at once with `app.release(bytes)`; without, the page fetches it once.
 
 ```cpp
 app.expose("thumbnail", [](uniapi::Bytes image, int width) {
@@ -1046,9 +1066,33 @@ app.expose("thumbnail", [](uniapi::Bytes image, int width) {
 });
 ```
 
-Measured on Linux: about 570 MB/s from the page to C++ for large data (8 MB per call in
-~14 ms), and ~0.4 ms per call for small data. For a steady flow of frames from C++, use a
-stream (below).
+**Without a copy.** A value made in that shared memory crosses as an id, at any size:
+`app.sharedBuffer(size)` gives the page a `Uint8Array` there, and `Window::sharedBytes(size)`
+(the `App` has it too) gives C++ a `uniapi::SharedBytes`, writable on any thread. Without shared
+memory both are ordinary memory, sent as any value, so the same code runs everywhere.
+
+```js
+const out = await app.sharedBuffer(width * height * 4);
+gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
+await app.native.save(out);     // C++'s Bytes is this memory
+await app.returned(out);        // C++ let go (at once, unless it kept the Bytes): fill it again
+```
+
+```cpp
+app.expose("render", [&app](int width, int height) {
+    uniapi::SharedBytes out = app.sharedBytes(size_t(width) * height * 4);
+    Render(out.data(), width, height);   // any thread, before it is sent
+    return out.bytes();                  // the page's Uint8Array is this memory
+});
+```
+
+Passed, the memory is lent: the page writes it again after `app.returned()`, and C++ drops a
+`SharedBytes` it sent and makes another (the same memory comes back once the page let go).
+Each window keeps up to `AppOptions::sharedTransferPool` (1 GiB) of that memory free for the
+next values, since memory written again costs a fraction of new memory, and gives back what
+is unused for `AppOptions::sharedTransferIdle` (10 s); `Window::transferPool()` tells how much
+it has. See Performance for what it costs; for a steady flow of frames from C++, a stream
+(below) avoids even the messages.
 
 ### Changing the page from C++: DOM command lists (`include/uniapi/dom.hpp`)
 
@@ -1177,12 +1221,29 @@ back:
 
 | | Per 8 MB frame |
 |---|---|
-| Sink, shared memory | ~0.28 ms (no copy: handing the slot over and back) |
+| Sink, shared memory | ~0.05–0.3 ms (no copy: handing the slot over and back) |
+| `app.sharedBuffer()` in a call, shared memory | ~0.06 ms (no copy) |
+| `Bytes` in a call, shared memory | ~3.6 ms (copied in once) |
 | Sink, uploads (no shared memory) | ~120 ms |
-| `Bytes` in a call (uploaded) | ~107 ms |
+| `Bytes` in a call, uploaded (no shared memory) | ~107 ms |
 
 The page writes into the slot itself (`readPixels` straight into `slot.bytes`, say), so with
 shared memory the only copy is the one that fills it.
+
+Binary values in calls, both ways, Windows 11, WebView2 158 (`uniapi_latency --binary`): the
+median of a value's round trip in ms. Copied: the page's own `Uint8Array` to C++, a `Bytes` from
+a vector to the page, each copied once into shared memory; made there: `app.sharedBuffer()`
+and `SharedBytes`. The web engine's processes didn't grow at any size. Before, without the
+transfer pool, uploads and downloads:
+
+| Value | To C++, copied | To C++, made there | To the page, copied | To the page, made there | Upload | Download |
+|---|---|---|---|---|---|---|
+| 16 B | 0.2 | 0.2 | 0.2 | 0.2 | 2.0 | 1.4 |
+| 1 MiB | 0.4 | 0.2 | 0.3 | 0.2 | 21 | 13 |
+| 16 MiB | 3.0 | 0.5 | 2.6 | 0.5 | 312 | 173 |
+| 64 MiB | 9.0 | 0.2 | 13 | 0.3 | 1188 | 695 |
+| 256 MiB | 33 | 0.2 | 37 | 2.0 | 4710 (+4.9 GB) | 2782 (+1.3 GB) |
+| 768 MiB | 98 | 0.3 | 113 | 0.8 | none (512 MiB ended the browser process) | 8344 (+3.9 GB) |
 
 ## Project layout
 

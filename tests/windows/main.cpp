@@ -191,6 +191,11 @@ int main() {
                      report.value("who", "") == "window" && report.value("shared", "") == "from the app"
                          && report.value("bytesLen", 0) == 1000 && report.value("madeBytes", 0) == 500 && report.value("madeFirst", 0) == 7,
                      report.dump());
+        checks.Check(app.sharedMemory() ? "its binary data goes through its own window's shared memory"
+                                        : "its binary data is uploaded and downloaded (no shared memory)",
+                     report.value("sharedLen", 0) == 2000 && report.value("sharedMemory", false) == app.sharedMemory()
+                         && report.value("madeShared", !app.sharedMemory()) == app.sharedMemory(),
+                     report.dump());
         ok = co_await WaitFor(app, [&] { return toApp.size() >= 2; });
         checks.Check("its events: the app's handler where its window has none", ok && toApp.back() == "second",
                      std::to_string(toApp.size()));

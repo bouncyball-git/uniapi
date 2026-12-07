@@ -20,10 +20,22 @@
 //   const slot = await sink.acquire();                //   a free slot: slot.buffer, slot.bytes
 //   sink.publish(slot, size, meta);                   //   fill it, then hand it over
 //   await app.native.thumbnail(file, 200);            // binary data to C++ (uniapi::Bytes)
+//   const out = await app.sharedBuffer(size);         // a Uint8Array to fill and pass without a copy
+//   app.release(bytes);                               // done with binary data (from C++, or out)
+//   await app.returned(out);                          // C++ is done with what was passed in out
 //
 // Binary values (ArrayBuffer, typed arrays, DataView, Blob/File) can go anywhere in a call's
 // arguments or an event's data. They are sent outside the JSON, without base64; C++ takes
-// them as uniapi::Bytes. Messages still reach C++ in the order you send them.
+// them as uniapi::Bytes. Messages still reach C++ in the order you send them. Where the page has
+// shared memory (Windows, Linux) a value is copied once, into shared memory C++ reads as it is;
+// one filled in app.sharedBuffer() memory, or a Uint8Array from C++, isn't copied at all. C++
+// may keep a value past its call (a Bytes it holds on to): until app.returned() says it has let
+// go, don't write into memory you passed. Elsewhere values are uploaded.
+//
+// Binary data from C++ arrives as a Uint8Array: where the page has shared memory a view of it, the
+// very memory C++ wrote, else a downloaded copy. It is yours to keep, read and write; the memory
+// goes back to C++ when the page drops it (the garbage collector) or at once with app.release(),
+// after which it mustn't be touched (on Windows it is gone: its length reads 0).
 //
 // Register handlers right after connect(), in the same task: the app only starts sending
 // once the page is ready, and that can't happen before your code yields.
@@ -43,6 +55,7 @@
     const DOM_STREAM = 'uniapi.dom';
     const UPLOAD_KEY = '$uniapi.upload';      // stands in for binary data; see src/core/app.cpp
     const DOWNLOAD_KEY = '$uniapi.download';  // binary data from C++, fetched before use
+    const REGION_KEY = '$uniapi.region';      // binary data in shared memory, either way
 
     // --- Binary data in calls and events ---------------------------------------------------
 
@@ -252,6 +265,32 @@
         const dropRegions = options._dropRegions;
         let sharedOk = true;  // false once this page gave up on shared memory
         let welcomed = false;
+
+        // Binary values in shared memory: the transfer pool (see src/core/app.cpp). Every time C++
+        // shares one of its regions with the page it is a handout, an ArrayBuffer here until the
+        // page lets go (done). Handouts may arrive before or after the message naming them:
+        // arrived keeps the early ones, abandoned the ones given up on (dropped when they come).
+        const arrived = new Map();          // id -> ArrayBuffer
+        const transferWaiters = new Map();  // id -> resolve
+        const abandoned = new Set();
+        // The page's handouts it doesn't keep itself (values from C++, sharedBuffer()s), known by
+        // their buffer: passed to C++ as they are, let go when collected or released.
+        const handoutOf = new WeakMap();    // ArrayBuffer -> { id, lease }
+        const finalizer = typeof FinalizationRegistry === 'function'
+            ? new FinalizationRegistry((id) => letGo(id)) : null;
+        // Leases: handouts the page writes its values into, kept for the next ones (id -> { id,
+        // buffer, busy (being written), idleSince }). lent: how many values passed to C++ in each
+        // handout it hasn't let go of yet; the page doesn't write a lease again before.
+        const leases = new Map();
+        const leaseAnswers = new Map();     // lease request number -> resolve
+        let nextLease = 1;
+        const lent = new Map();             // id -> values
+        const returnWaiters = new Map();    // id -> [resolve] (app.returned)
+        let pendingDone = [];
+        let leaseTimer = null;
+        let transferPool = 2 ** 30;          // idle leases kept, at most (C++'s sharedTransferPool)
+        let transferIdle = 10000;           // ms an idle lease is kept (C++'s sharedTransferIdle)
+        let transfersOk = true;             // false once a handout didn't arrive: upload instead
         let isReady = false;
         let resolveReady;
         const ready = new Promise((resolve) => { resolveReady = resolve; });
@@ -281,22 +320,279 @@
             if (!response.ok) throw new Error(`sending binary data failed (${response.status})`);
         }
 
-        // Sends `message` once `field` (its args or data) is uploaded. onError gets the error if
-        // an upload fails or the message can't be sent (e.g. a value JSON can't hold, like a BigInt).
-        function sendWithBinary(message, field, onError) {
-            let uploads = null;
+        // The size of region C++ makes for `size` bytes (as RegionSize in src/core/app.cpp).
+        function regionSize(size) {
+            const step = size < 1048576 ? 65536 : 1048576;
+            return Math.max(65536, Math.ceil(size / step) * step);
+        }
+
+        // The page lets go of a handout. At once (release(), a lease closed): C++ hears it before
+        // whatever the page sends next, so its memory is there for that. Else (collected) in one
+        // done message with the others let go in the same task.
+        function letGo(id, now = false) {
+            if (now) {
+                send({ t: 'done', transfer: [id] });
+                return;
+            }
+            pendingDone.push(id);
+            if (pendingDone.length > 1) return;
+            queueMicrotask(() => {
+                const ids = pendingDone;
+                pendingDone = [];
+                send({ t: 'done', transfer: ids });
+            });
+        }
+
+        // A handout the page won't use: its buffer, if it came already, goes at once, else when it comes.
+        function abandon(id) {
+            const buffer = arrived.get(id);
+            arrived.delete(id);
+            if (buffer) releaseRegion(buffer);
+            else abandoned.add(id);
+        }
+
+        // A handout's buffer, or null if it doesn't arrive within regionTimeout (then abandoned).
+        function transferFor(id) {
+            const buffer = arrived.get(id);
+            if (buffer) {
+                arrived.delete(id);
+                return Promise.resolve(buffer);
+            }
+            return new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                    transferWaiters.delete(id);
+                    abandoned.add(id);
+                    resolve(null);
+                }, regionTimeout);
+                transferWaiters.set(id, (value) => {
+                    clearTimeout(timer);
+                    resolve(value);
+                });
+            });
+        }
+
+        // A handout didn't come: binary values are uploaded and downloaded from now on.
+        function giveUpTransfers() {
+            if (!transfersOk) return;
+            transfersOk = false;
+            console.warn(`uniapi: shared memory for binary values didn't arrive within ${regionTimeout} ms; ` +
+                         'they are uploaded and downloaded instead');
+            send({ t: 'unshared', transfers: true });
+        }
+
+        const transfersOn = () => transfersOk && sharedOk && capabilities.sharedMemory;
+
+        function leaseIdle(lease) {
+            lease.busy = false;
+            lease.idleSince = performance.now();
+            scheduleLeaseTrim();
+        }
+
+        // The smallest idle lease that fits `size` bytes and isn't more than twice what a new one
+        // would be, marked busy; or null.
+        function takeIdleLease(size) {
+            const wanted = regionSize(size);
+            let best = null;
+            for (const lease of leases.values()) {
+                if (lease.busy || lent.has(lease.id)) continue;
+                const capacity = lease.buffer.byteLength;
+                if (capacity < size || capacity > 2 * wanted) continue;
+                if (!best || capacity < best.buffer.byteLength) best = lease;
+            }
+            if (best) best.busy = true;
+            return best;
+        }
+
+        // An idle lease, or a new one from C++ (lease); null if none can be had.
+        async function takeLease(size) {
+            const idle = takeIdleLease(size);
+            if (idle) return idle;
+            if (!transfersOn()) return null;
+            const n = nextLease++;
+            const answer = await new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                    leaseAnswers.delete(n);
+                    resolve(undefined);
+                }, regionTimeout);
+                leaseAnswers.set(n, (value) => {
+                    clearTimeout(timer);
+                    resolve(value);
+                });
+                send({ t: 'lease', n, size });
+            });
+            if (answer === undefined) {  // no answer at all
+                giveUpTransfers();
+                return null;
+            }
+            if (answer === null) return null;  // C++ had no memory for it: this value is uploaded
+            const buffer = await transferFor(answer.id);
+            if (!buffer) {
+                letGo(answer.id);
+                giveUpTransfers();
+                return null;
+            }
+            const lease = { id: answer.id, buffer, busy: true, idleSince: 0 };
+            leases.set(lease.id, lease);
+            return lease;
+        }
+
+        // Closes idle leases unused for transferIdle, then the longest unused while together they
+        // pass the pool (as C++'s free regions).
+        function scheduleLeaseTrim() {
+            if (leaseTimer === null) leaseTimer = setTimeout(trimLeases, Math.min(2000, Math.max(10, transferIdle / 5)));
+        }
+
+        function dropLease(lease) {
+            leases.delete(lease.id);
+            releaseRegion(lease.buffer);
+            letGo(lease.id, true);
+        }
+
+        function trimLeases() {
+            leaseTimer = null;
+            const now = performance.now();
+            const idle = [];
+            for (const lease of [...leases.values()]) {
+                if (lease.busy || lent.has(lease.id)) continue;
+                if (now - lease.idleSince >= transferIdle) dropLease(lease);
+                else idle.push(lease);
+            }
+            let total = idle.reduce((sum, lease) => sum + lease.buffer.byteLength, 0);
+            idle.sort((a, b) => a.idleSince - b.idleSince);
+            while (idle.length && total > transferPool) {
+                const lease = idle.shift();
+                total -= lease.buffer.byteLength;
+                dropLease(lease);
+            }
+            if (idle.length) scheduleLeaseTrim();
+        }
+
+        function lendRegion(placeholder, id, offset, size, lentIds) {
+            placeholder[REGION_KEY] = { id, offset, size };
+            lent.set(id, (lent.get(id) || 0) + 1);
+            lentIds.push(id);
+            return 'regions';
+        }
+
+        // C++ let go of values passed in these handouts (done), or they were never sent.
+        function returnLent(ids) {
+            for (const id of ids) {
+                const count = (lent.get(id) || 0) - 1;
+                if (count > 0) {
+                    lent.set(id, count);
+                    continue;
+                }
+                lent.delete(id);
+                const lease = leases.get(id);
+                if (lease && !lease.busy) leaseIdle(lease);
+                const waiters = returnWaiters.get(id);
+                returnWaiters.delete(id);
+                if (waiters) waiters.forEach((resolve) => resolve());
+            }
+        }
+
+        const viewOf = (value) => value instanceof ArrayBuffer ? new Uint8Array(value)
+            : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            : null;  // a Blob
+
+        async function readBlob(blob, target) {
+            if (typeof blob.stream !== 'function') {
+                target.set(new Uint8Array(await blob.arrayBuffer()));
+                return;
+            }
+            const reader = blob.stream().getReader();
+            let offset = 0;
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                target.set(value, offset);
+                offset += value.byteLength;
+            }
+        }
+
+        // Without waiting: a handout's buffer as it is (no copy), an empty value, or a copy into an
+        // idle lease. Null if it has to wait.
+        function placeNow(placeholder, body, lentIds) {
+            const view = viewOf(body);
+            const size = view ? view.byteLength : body.size;
+            if (view) {
+                const handout = handoutOf.get(view.buffer);
+                if (handout) return lendRegion(placeholder, handout.id, view.byteOffset, size, lentIds);
+            }
+            if (size === 0) {
+                placeholder[REGION_KEY] = { id: 0, offset: 0, size: 0 };
+                return 'regions';
+            }
+            if (!view) return null;  // a Blob is read asynchronously
+            const lease = takeIdleLease(size);
+            if (!lease) return null;
+            new Uint8Array(lease.buffer, 0, size).set(view);  // the one copy
+            lease.busy = false;
+            return lendRegion(placeholder, lease.id, 0, size, lentIds);
+        }
+
+        // A copy into a new lease; null if none can be had.
+        async function placeLater(placeholder, body, lentIds) {
+            const view = viewOf(body);
+            const size = view ? view.byteLength : body.size;
+            const lease = await takeLease(size);
+            if (!lease) return null;
+            try {
+                const target = new Uint8Array(lease.buffer, 0, size);
+                if (view) target.set(view);
+                else await readBlob(body, target);
+            } catch (err) {
+                leaseIdle(lease);
+                throw err;
+            }
+            lease.busy = false;
+            return lendRegion(placeholder, lease.id, 0, size, lentIds);
+        }
+
+        // One binary value into shared memory, or uploaded: 'regions' or 'uploads' (the message's
+        // flag), or a promise of it when that has to wait (the connection, a new lease, an upload).
+        function placeBinary(placeholder, body, lentIds, uploadOnly) {
+            if (welcomed && !uploadOnly && transfersOn()) {
+                const placed = placeNow(placeholder, body, lentIds);
+                if (placed) return placed;
+            }
+            return (async () => {
+                await sessionKnown;
+                if (!uploadOnly && transfersOn()) {
+                    const placed = placeNow(placeholder, body, lentIds) || await placeLater(placeholder, body, lentIds);
+                    if (placed) return placed;
+                }
+                const number = nextUpload++;
+                placeholder[UPLOAD_KEY] = number;
+                await upload(number, body);
+                return 'uploads';
+            })();
+        }
+
+        // Sends `message` once the binary values in `field` (its args or data) are in shared memory
+        // or uploaded (uploadOnly: always uploaded). onError gets the error if an upload fails or
+        // the message can't be sent (e.g. a value JSON can't hold, like a BigInt).
+        function sendWithBinary(message, field, onError, uploadOnly = false) {
+            let pending = null;
             if (containsBinary(message[field])) {
                 const found = [];
                 message[field] = replaceBinary(message[field], found);
-                uploads = Promise.all(found.map(({ placeholder, body }) => {
-                    const number = nextUpload++;
-                    placeholder[UPLOAD_KEY] = number;
-                    return upload(number, body);
-                }));
-                uploads.catch(() => {});  // handled in the queue below, not "unhandled"
-                message.uploads = true;
+                const lentIds = [];
+                const placed = found.map(({ placeholder, body }) => placeBinary(placeholder, body, lentIds, uploadOnly));
+                const flag = (kind) => { message[kind] = true; };
+                if (placed.every((kind) => typeof kind === 'string')) {
+                    placed.forEach(flag);
+                } else {
+                    pending = Promise.all(placed).then((kinds) => kinds.forEach(flag));
+                    pending.catch(() => {});  // handled in the queue below, not "unhandled"
+                }
+                const failed = onError;
+                onError = (err) => {
+                    returnLent(lentIds);  // never sent: C++ won't let go of them
+                    failed(err);
+                };
             }
-            if (!uploads && queued === 0) {
+            if (!pending && queued === 0) {
                 try {
                     send(message);
                 } catch (err) {
@@ -305,7 +601,7 @@
                 return;
             }
             queued++;
-            const waitFor = uploads || Promise.resolve();
+            const waitFor = pending || Promise.resolve();
             // The catch keeps the queue itself from rejecting, so one failed message can't skip
             // or fail the messages after it.
             queue = queue.then(() => waitFor).then(() => send(message)).catch(onError).finally(() => queued--);
@@ -348,6 +644,7 @@
             console.warn(`uniapi: shared memory regions didn't arrive within ${regionTimeout} ms; ` +
                          'streams use the fetch fallback');
             sharedOk = false;
+            transfersOk = false;
             capabilities.sharedMemory = false;
             for (const entry of streams.values()) entry.shared = false;
             for (const entry of sinks.values()) entry.shared = false;  // (sinks upload instead)
@@ -399,6 +696,18 @@
         transport.onRegion((info, buffer, release) => {
             releaseRegion = release;
             const dropped = dropRegions === 'all' || (dropRegions === 'later' && isReady);
+            if (info && info.transfer !== undefined) {  // a handout: kept apart from streams' and sinks'
+                const id = info.transfer;
+                if (dropped || abandoned.delete(id)) {
+                    release(buffer);
+                    return;
+                }
+                const waiter = transferWaiters.get(id);
+                transferWaiters.delete(id);
+                if (waiter) waiter(buffer);
+                else arrived.set(id, buffer);
+                return;
+            }
             // Not wanted: a replaced stream's, after giving up on shared memory, or for a stream
             // that already switched to fetching because its regions came too late.
             const fetching = (id) => [...streams.values(), ...sinks.values()].some((entry) => entry.id === id && !entry.shared);
@@ -429,13 +738,32 @@
             return new Uint8Array(await response.arrayBuffer());
         }
 
-        // `value` with every download placeholder replaced (in place) by its bytes.
+        // A value in a handout: a view of its buffer, which is the page's until it lets go. If the
+        // handout doesn't arrive it is fetched instead (which ends the handout).
+        async function receiveValue({ id, offset, size }) {
+            if (!id) return new Uint8Array(0);
+            const buffer = await transferFor(id);
+            if (buffer) {
+                handoutOf.set(buffer, { id, lease: false });
+                if (finalizer) finalizer.register(buffer, id, buffer);
+                return new Uint8Array(buffer, offset, size);
+            }
+            giveUpTransfers();
+            const response = await fetch(`/uniapi/transfer/${id}`);
+            if (!response.ok) throw new Error(`receiving binary data failed (${response.status})`);
+            return new Uint8Array(await response.arrayBuffer());
+        }
+
+        // `value` with every download or region placeholder replaced (in place) by its bytes.
         async function resolveDownloads(value, depth = 0) {
             if (value === null || typeof value !== 'object' || depth > 64) return value;
             if (!Array.isArray(value)) {
                 const keys = Object.keys(value);
                 if (keys.length === 1 && keys[0] === DOWNLOAD_KEY && typeof value[DOWNLOAD_KEY] === 'string') {
                     return download(value[DOWNLOAD_KEY]);
+                }
+                if (keys.length === 1 && keys[0] === REGION_KEY && value[REGION_KEY] && typeof value[REGION_KEY] === 'object') {
+                    return receiveValue(value[REGION_KEY]);
                 }
             }
             await Promise.all(Object.keys(value).map(async (key) => {
@@ -447,14 +775,14 @@
         const payloadField = { result: 'value', call: 'args', event: 'data' };
 
         function receive(message) {
-            if (!message.downloads && inboundQueued === 0) {
+            if (!message.downloads && !message.regions && inboundQueued === 0) {
                 handle(message);
                 return;
             }
             inboundQueued++;
             let downloads = null;
             const field = payloadField[message.t];
-            if (message.downloads && field) {
+            if ((message.downloads || message.regions) && field) {
                 // Start fetching now; handle it when the messages before it are done.
                 downloads = resolveDownloads(message[field]).then((value) => { message[field] = value; });
                 downloads.catch(() => {});  // handled in the queue below, not "unhandled"
@@ -484,6 +812,21 @@
             } catch {
                 return;
             }
+            // Not kept in order with the rest: C++ let go of values, or answers a lease.
+            if (message.t === 'done') {
+                returnLent(Array.isArray(message.transfer) ? message.transfer : []);
+                return;
+            }
+            if (message.t === 'lease') {
+                const answer = leaseAnswers.get(message.n);
+                leaseAnswers.delete(message.n);
+                if (answer) answer(message.failed ? null : { id: message.id, size: message.size });
+                else if (!message.failed) {  // it came too late
+                    abandon(message.id);
+                    letGo(message.id);
+                }
+                return;
+            }
             receive(message);
         });
 
@@ -491,6 +834,8 @@
             switch (message.t) {
             case 'welcome':
                 capabilities.sharedMemory = !!message.sharedMemory;
+                if (typeof message.transferPool === 'number') transferPool = message.transferPool;
+                if (typeof message.transferIdle === 'number') transferIdle = message.transferIdle;
                 resolveSession(message.session);
                 message.streams.forEach(addStream);
                 (message.sinks || []).forEach(addSink);
@@ -642,7 +987,8 @@
                     const message = { t: 'put', sink: slot.sink, id: slot.id, slot: slot.index, size, meta };
                     const inRegion = entry.shared && (regions.get(entry.id) || [])[slot.index] === slot.buffer;
                     if (!inRegion) message.data = new Uint8Array(slot.buffer, 0, size);
-                    // Through the queue: after any message still waiting for its uploads.
+                    // Through the queue: after any message still waiting for its uploads. (A
+                    // sink's bytes go in its own regions, or uploaded: not through the pool.)
                     sendWithBinary(message, 'data', (err) => {
                         console.error(`uniapi: sink "${slot.sink}" slot not sent`, err);
                         const now = sinks.get(slot.sink);
@@ -650,7 +996,7 @@
                             now.free.add(slot.index);
                             wakeSink(slot.sink);
                         }
-                    });
+                    }, true);
                     return true;
                 },
             };
@@ -725,6 +1071,60 @@
             // The sink C++ made under this name (App::sink): see sinkHandle above.
             sink(name) {
                 return sinkHandle(name);
+            },
+            // A Uint8Array of `size` bytes to fill and pass to C++ (in a call, a result, an event)
+            // without a copy: shared memory C++ reads as it is, where the page has it (else
+            // memory of the page's own, uploaded when passed). Passed, it is lent: write it again
+            // once C++ let go (await app.returned(bytes); after a call's answer it usually has).
+            // Done with it: app.release(bytes), and the next sharedBuffer() of about its size is
+            // that same memory; dropped, it goes back to C++ when it is collected.
+            // Testing only (tests/selftest): the page's side of the transfer pool, its leases (kept
+            // by the library), handouts that came before the message naming them, and handouts
+            // with values C++ hasn't let go of.
+            _transfers() {
+                return { leases: leases.size, arrived: arrived.size, lent: lent.size };
+            },
+            async sharedBuffer(size) {
+                if (!Number.isInteger(size) || size < 0) {
+                    throw new RangeError('uniapi: sharedBuffer(size) takes a whole number of bytes');
+                }
+                await ready;
+                const lease = size > 0 && transfersOn() ? takeIdleLease(size) || await takeLease(size) : null;
+                if (!lease) return new Uint8Array(size);
+                leases.delete(lease.id);  // the page's own now: known by its buffer, not kept
+                handoutOf.set(lease.buffer, { id: lease.id, lease: true });
+                if (finalizer) finalizer.register(lease.buffer, lease.id, lease.buffer);
+                return new Uint8Array(lease.buffer, 0, size);
+            },
+            // Done with binary data in shared memory: a Uint8Array from C++ (its memory goes back
+            // at once; it mustn't be touched again) or from sharedBuffer() (kept for the next
+            // one). False for anything else (nothing to do).
+            release(bytes) {
+                const buffer = bytes instanceof ArrayBuffer ? bytes : ArrayBuffer.isView(bytes) ? bytes.buffer : null;
+                const handout = buffer && handoutOf.get(buffer);
+                if (!handout) return false;
+                handoutOf.delete(buffer);
+                if (finalizer) finalizer.unregister(buffer);
+                if (handout.lease && transfersOn()) {
+                    const lease = { id: handout.id, buffer, busy: false, idleSince: 0 };
+                    leases.set(lease.id, lease);
+                    if (!lent.has(lease.id)) leaseIdle(lease);
+                } else {
+                    releaseRegion(buffer);
+                    letGo(handout.id, true);
+                }
+                return true;
+            },
+            // Resolves once C++ let go of what was passed in this memory (a sharedBuffer(), or a
+            // Uint8Array from C++ passed back), so the page may write it again; at once if it has.
+            returned(bytes) {
+                const buffer = bytes instanceof ArrayBuffer ? bytes : ArrayBuffer.isView(bytes) ? bytes.buffer : null;
+                const handout = buffer && handoutOf.get(buffer);
+                if (!handout || !lent.has(handout.id)) return Promise.resolve();
+                return new Promise((resolve) => {
+                    if (!returnWaiters.has(handout.id)) returnWaiters.set(handout.id, []);
+                    returnWaiters.get(handout.id).push(resolve);
+                });
             },
             // Stops receiving a stream: its handler isn't called again (one that is running
             // finishes), and the frames that still arrive are handed back unread.

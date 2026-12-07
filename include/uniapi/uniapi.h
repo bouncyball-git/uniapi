@@ -90,7 +90,7 @@ typedef struct uniapi_options {
     int resizable;              /* 1 */
     int keep_aspect_ratio;      /* 0; 1: resizing keeps width:height (Windows, GTK 3 on X11) */
     int fullscreen;             /* 0 */
-    int shared_memory;          /* 1: zero-copy streams where supported */
+    int shared_memory;          /* 1: zero-copy streams, sinks and binary values where supported */
     int activate;               /* 1: take keyboard focus when the window opens */
     const char* host;           /* "uniapi.example" */
     const char* data_directory; /* NULL: a per-user folder named after the executable */
@@ -127,6 +127,10 @@ typedef struct uniapi_options {
     int context_menu;           /* 1; 0: the engine's right-click menu keeps only its text editing
                                  * items (cut, copy, paste...), none elsewhere
                                  * (AppOptions::contextMenu) */
+    size_t shared_transfer_pool; /* 1 GiB: free shared memory each window keeps for the next binary
+                                  * values (AppOptions::sharedTransferPool) */
+    unsigned shared_transfer_idle_ms; /* 10000: how long a free region of it is kept unused
+                                       * (AppOptions::sharedTransferIdle) */
 } uniapi_options;
 
 void uniapi_options_init(uniapi_options* options); /* fills in the defaults above */
@@ -193,6 +197,22 @@ const unsigned char* uniapi_bytes_data(const uniapi_bytes* bytes, size_t index, 
  * call arguments or event data). Free it. It works once, for the current page: send it soon
  * (within a minute) in one message. */
 char* uniapi_bytes_json(const void* data, size_t size);
+/* Binary data for the page without a copy (SharedBytes in uniapi.hpp): `size` bytes at *data,
+ * in the main window's shared memory where its page has some (else memory of its own), and the
+ * JSON standing for them, as uniapi_bytes_json's (free it; send it once, within a minute). Fill
+ * the bytes, on any thread, before sending the JSON; once sent don't write them again: the
+ * page's Uint8Array is that memory. UI thread only; NULL if the memory can't be had. Size 0:
+ * an empty value, *data NULL. uniapi_window_shared_bytes for another window's page. */
+char* uniapi_shared_bytes(uniapi_app* app, size_t size, unsigned char** data);
+/* The main window's transfer pool now (TransferPool in uniapi.hpp): its shared regions and their
+ * size, the free ones, and the handouts its page holds. All zero without shared memory. UI
+ * thread only; 0 (and *out zeroed) elsewhere. uniapi_window_transfer_pool for another window. */
+typedef struct uniapi_transfer_pool_info {
+    size_t regions, bytes;
+    size_t free_regions, free_bytes;
+    size_t page_holds;
+} uniapi_transfer_pool_info;
+int uniapi_transfer_pool(const uniapi_app* app, uniapi_transfer_pool_info* out);
 
 /* --- Connection -------------------------------------------------------------------------------- */
 
@@ -434,6 +454,8 @@ void uniapi_window_on_connect(uniapi_window* window, uniapi_page_handler handler
 void uniapi_window_on_disconnect(uniapi_window* window, uniapi_page_handler handler, void* user);
 int uniapi_window_connected(const uniapi_window* window);
 int uniapi_window_shared_memory(const uniapi_window* window);
+char* uniapi_window_shared_bytes(uniapi_window* window, size_t size, unsigned char** data); /* see uniapi_shared_bytes */
+int uniapi_window_transfer_pool(const uniapi_window* window, uniapi_transfer_pool_info* out); /* see uniapi_transfer_pool */
 uniapi_stream* uniapi_window_stream_create(uniapi_window* window, const char* name, size_t slot_size, int slot_count);
 uniapi_sink* uniapi_window_sink_create(uniapi_window* window, const char* name, size_t slot_size, int slot_count);
 /* Sends a stream to another window's page too (one set of slots; a slot comes back once every

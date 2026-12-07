@@ -182,6 +182,8 @@ void uniapi_options_init(uniapi_options* options) {
     options->max_height = defaults.maxHeight;
     options->background_color = nullptr;
     options->context_menu = defaults.contextMenu;
+    options->shared_transfer_pool = defaults.sharedTransferPool;
+    options->shared_transfer_idle_ms = unsigned(defaults.sharedTransferIdle.count());
 }
 
 namespace {
@@ -222,6 +224,8 @@ uniapi_app* uniapi_app_new(const uniapi_options* options) {
             o.maxHeight = options->max_height;
             if (options->background_color) o.backgroundColor = options->background_color;
             o.contextMenu = options->context_menu != 0;
+            o.sharedTransferPool = options->shared_transfer_pool;
+            o.sharedTransferIdle = std::chrono::milliseconds(options->shared_transfer_idle_ms);
         }
         return new uniapi_app(o);
     });
@@ -407,6 +411,40 @@ char* uniapi_bytes_json(const void* data, size_t size) {
     return Guard<char*>(nullptr, [&] {
         if (!data && size > 0) throw std::invalid_argument("uniapi_bytes_json: no data");
         return Dup(Text(json(uniapi::Bytes(data, size))));
+    });
+}
+
+namespace {
+// The placeholder keeps the memory until it is sent (or pruned after a minute).
+char* SharedBytesJson(uniapi::Window& window, size_t size, unsigned char** data) {
+    if (data) *data = nullptr;
+    const uniapi::SharedBytes bytes = window.sharedBytes(size);
+    char* text = Dup(Text(json(bytes)));
+    if (data) *data = bytes.data();
+    return text;
+}
+
+int TransferPoolOf(const uniapi::Window& window, uniapi_transfer_pool_info* out) {
+    const uniapi::TransferPool pool = window.transferPool();
+    out->regions = pool.regions;
+    out->bytes = pool.bytes;
+    out->free_regions = pool.freeRegions;
+    out->free_bytes = pool.freeBytes;
+    out->page_holds = pool.pageHolds;
+    return 1;
+}
+}  // namespace
+
+char* uniapi_shared_bytes(uniapi_app* app, size_t size, unsigned char** data) {
+    return Guard<char*>(nullptr, [&] { return SharedBytesJson(app->app, size, data); });
+}
+
+int uniapi_transfer_pool(const uniapi_app* app, uniapi_transfer_pool_info* out) {
+    if (!out) return 0;
+    *out = uniapi_transfer_pool_info{};
+    return Guard(0, [&] {
+        if (!app) throw std::invalid_argument("no app");
+        return TransferPoolOf(app->app, out);
     });
 }
 
@@ -964,6 +1002,17 @@ int uniapi_window_connected(const uniapi_window* window) {
 }
 int uniapi_window_shared_memory(const uniapi_window* window) {
     return Guard(0, [&] { return window && WindowOf(window)->sharedMemory() ? 1 : 0; });
+}
+char* uniapi_window_shared_bytes(uniapi_window* window, size_t size, unsigned char** data) {
+    return Guard<char*>(nullptr, [&] { return SharedBytesJson(WindowOf(window), size, data); });
+}
+int uniapi_window_transfer_pool(const uniapi_window* window, uniapi_transfer_pool_info* out) {
+    if (!out) return 0;
+    *out = uniapi_transfer_pool_info{};
+    return Guard(0, [&] {
+        if (!window) throw std::invalid_argument("no window");
+        return TransferPoolOf(*WindowOf(window), out);
+    });
 }
 
 uniapi_stream* uniapi_window_stream_create(uniapi_window* window, const char* name, size_t slot_size, int slot_count) {

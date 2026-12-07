@@ -243,7 +243,7 @@ tr.group td { background: var(--lane); font: 600 12px/1.3 var(--font-mono); lett
         <a href="#ref-window"><code>Window</code> · <code>WindowOptions</code></a>
         <a href="#ref-options"><code>AppOptions</code></a>
         <a href="#ref-reply"><code>Reply</code> · <code>Result</code></a>
-        <a href="#ref-bytes"><code>Bytes</code></a>
+        <a href="#ref-bytes"><code>Bytes</code> · <code>SharedBytes</code></a>
         <a href="#ref-stream"><code>Stream</code></a>
         <a href="#ref-dom"><code>DomCommandWriter</code></a>
         <a href="#ref-assets">Assets · helpers</a>
@@ -673,8 +673,9 @@ app.on("dropped", [&amp;](const uniapi::json&amp; d) {
     std::thread([data] { Import(data); }).detach();
 });</pre>
     <div class="prose">
-        <p>Binary values don't go into the JSON. <code>uniapi.js</code> POSTs each one to the app, puts a small placeholder in its place, and sends the call or event once the data has arrived. Nothing is base64-encoded. Messages still reach C++ in the order the page sent them, even when one waits for its data. Measured on Linux: about 570 MB/s for large data (8 MB per call in ~14 ms), and ~0.4 ms per call for small data. On macOS the data must be a buffer, not a Blob, when it reaches the request: WKWebView delivers a Blob POST body as nothing, so <code>uniapi.js</code> reads Blobs into ArrayBuffers first (WebKitGTK needs the same).</p>
-        <p>A typed parameter takes the data directly. A <code>(const json&amp; args, Reply)</code> handler, an event handler or a <code>call()</code>'s <code>done</code> callback gets it with <code>get&lt;uniapi::Bytes&gt;()</code>: until the call is answered, or until the handler returns. A <code>Bytes</code> itself stays valid as long as you keep it; it is a shared, read-only buffer, cheap to copy and safe to pass to another thread. The placeholders are random tokens, so page data can't name another call's bytes.</p>
+        <p>Binary values don't go into the JSON, and nothing is base64-encoded. Where the page has shared memory (Windows, Linux), each window keeps a pool of it for them, shared with its page: the side that sends copies the value into a free region of the pool, once, and the other side reads that memory as it is. A value made there to begin with isn't copied at all (<a href="#bytes-shared">below</a>). Without shared memory (macOS, <code>AppOptions::sharedMemory</code> false, a page whose regions didn't arrive) <code>uniapi.js</code> POSTs each value to the app and fetches C++'s, outside the JSON. Either way a call or event goes once its data is there, and messages reach the other side in the order they were sent, even when one waits for its data.</p>
+        <p>Measured on Windows (WebView2, <code>uniapi_latency --binary</code>, a value's round trip): through the pool 0.1 to 0.4 ms up to 1 MiB, a 256 MiB value copied in 31 to 37 ms each way, 768 MiB 97 to 113 ms; the web engine's processes don't grow. Uploaded instead, 256 MiB took 4.7 s and grew WebView2's browser process by 4.9 GB, and 512 MiB ended it: the pool is used for every value, 16 B included. Without shared memory, measured on Linux: about 570 MB/s for large data (8 MB per call in ~14 ms), and ~0.4 ms per call for small data. On macOS the data must be a buffer, not a Blob, when it reaches the request: WKWebView delivers a Blob POST body as nothing, so <code>uniapi.js</code> reads Blobs into ArrayBuffers first (WebKitGTK needs the same).</p>
+        <p>A typed parameter takes the data directly. A <code>(const json&amp; args, Reply)</code> handler, an event handler or a <code>call()</code>'s <code>done</code> callback gets it with <code>get&lt;uniapi::Bytes&gt;()</code>: until the call is answered, or until the handler returns. A <code>Bytes</code> itself stays valid as long as you keep it; it is a shared, read-only buffer, cheap to copy and safe to pass to another thread. With shared memory it is the memory the page wrote, not a copy: read-only for C++, but not unchangeable (the page could still write into it; <code>uniapi.js</code> doesn't, your page's code is yours), and the page uses that memory again once no <code>Bytes</code> on it is left. <code>vector()</code> copies it, once. The placeholders are random tokens, so page data can't name another call's bytes.</p>
         <p>The other way, put a <code>Bytes</code> in any JSON C++ sends: a return value, <code>Reply::resolve</code>, <code>App::call</code> arguments, <code>App::emit</code> data, nested anywhere. The page receives a <code>Uint8Array</code> in its place:</p>
     </div>
 <pre><span class="c">// C++</span>
@@ -687,7 +688,30 @@ app.emit("snapshot", {{"name", "frame.png"}, {"png", uniapi::Bytes(png.data(), p
 const small = await app.native.thumbnail(file, 200);           <span class="c">// a Uint8Array</span>
 img.src = URL.createObjectURL(new Blob([small], { type: 'image/png' }));</pre>
     <div class="prose">
-        <p>C++ keeps each <code>Bytes</code> under a random token, and the page fetches it once before handing the message to your code; messages after it wait, so the order is kept. Data the page never fetches is dropped when the page goes away, or after a minute.</p>
+        <p>Each <code>json(bytes)</code> is a one-time placeholder for the current page: send it once. When the message goes, C++ copies the value into the page's pool (none if it is there already: C++'s <a href="#bytes-shared"><code>SharedBytes</code></a>, or a <code>Uint8Array</code> from C++ the page passed back; a value the page sent from its own writable memory is copied when sent back, since the page writes its next values there); without shared memory it keeps the value under a random token and the page fetches it once. Either way the page has it before your code sees the message, and messages after it wait, so the order is kept. A placeholder never sent is dropped after a minute, or when the page goes away.</p>
+        <p>The page's <code>Uint8Array</code> is then a view of that shared memory, writable, which goes back to C++'s pool when the page drops it (the garbage collector) or at once with <code>app.release(bytes)</code>. Release what you're done with when you know it, a large value above all: a page that is idle may not collect it for a while.</p>
+    </div>
+    <h3 id="bytes-shared">Without a copy: <code>app.sharedBuffer</code> and <code>SharedBytes</code></h3>
+    <div class="prose">
+        <p>A value made in the pool crosses as an id, at any size: <code>app.sharedBuffer(size)</code> gives the page a <code>Uint8Array</code> there, and <code>Window::sharedBytes(size)</code> (the <code>App</code> has it too, for the main window) gives C++ one, writable on any thread. Fill it where you'd fill your own buffer (<code>readPixels</code>, a decoder's output, a file read into it) and pass it like any binary value. Measured on Windows: 768 MiB in 0.2 ms to C++ and under 1 ms to the page. Without shared memory both are ordinary memory, sent as any value, so the same code runs everywhere.</p>
+    </div>
+<pre><span class="c">// page: a frame read straight into shared memory, saved by C++</span>
+const out = await app.sharedBuffer(width * height * 4);
+gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);
+await app.native.save(out);                  <span class="c">// C++'s Bytes is this memory</span>
+await app.returned(out);                     <span class="c">// at once, unless C++ kept the Bytes</span>
+gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, out);   <span class="c">// the next one, same memory</span>
+app.release(out);                            <span class="c">// done with it</span>
+
+<span class="c">// C++: a picture rendered into the page's memory</span>
+app.expose("render", [&amp;app](int width, int height) {
+    uniapi::SharedBytes out = app.sharedBytes(size_t(width) * height * 4);
+    Render(out.data(), width, height);       <span class="c">// on any thread, before it is sent</span>
+    return out.bytes();                      <span class="c">// the page's Uint8Array is this memory</span>
+});</pre>
+    <div class="prose">
+        <p>Passed, the memory is lent. The page writes <code>out</code> again once C++ has let go: <code>await app.returned(out)</code>, which a call's answer usually already settled (C++ lets go of a call's arguments before it answers, unless a handler keeps the <code>Bytes</code>). C++ doesn't write a <code>SharedBytes</code> it sent: it drops it and makes another for the next value, and the pool gives it the same memory once the page let go.</p>
+        <p>Memory written for the first time costs more than memory written again (768 MiB: 236 ms against 41, Windows), so the pool keeps free regions for the next values: a value takes the smallest free one at least its size and at most twice it. Each window keeps up to <code>AppOptions::sharedTransferPool</code> (1 GiB) free, and gives back a region unused for <code>AppOptions::sharedTransferIdle</code> (10 s; the page its unused <code>sharedBuffer()</code> memory likewise). <code>Window::transferPool()</code> tells how much shared memory the pool has, how much of it is free, and how many pieces the page holds.</p>
     </div>
 </section>
 
@@ -838,7 +862,7 @@ app.stream('frames', (bytes, meta) =&gt; {
     <h2>Sinks: large data to C++</h2>
     <div class="prose">
         <p>A sink is a stream the other way round: a fixed pool of equally sized slots that the <em>page</em> fills and C++ receives. The page acquires a free slot, writes into its bytes, and publishes it with a size and some JSON; <code>onData</code> gets it on the UI thread, and <code>release()</code> hands it back. The pool is the backpressure: while C++ holds every slot, the page's <code>acquire()</code> waits.</p>
-        <p>With shared memory (Windows, Linux) the slot the page writes is the memory C++ reads: nothing is copied on the way. The page can even write into it directly, with <code>readPixels</code> into <code>slot.bytes</code>, say. Without shared memory (macOS, <code>AppOptions::sharedMemory</code> false, or a page whose regions didn't arrive) the page writes into a buffer of its own and <code>publish()</code> uploads its bytes: the same code on both sides, one copy. Measured on Windows: an 8 MB frame takes about 0.28 ms with shared memory, about 120 ms uploaded (and about 107 ms as <code>Bytes</code> in a call).</p>
+        <p>With shared memory (Windows, Linux) the slot the page writes is the memory C++ reads: nothing is copied on the way. The page can even write into it directly, with <code>readPixels</code> into <code>slot.bytes</code>, say. Without shared memory (macOS, <code>AppOptions::sharedMemory</code> false, or a page whose regions didn't arrive) the page writes into a buffer of its own and <code>publish()</code> uploads its bytes: the same code on both sides, one copy. Measured on Windows: an 8 MB frame takes about 0.05 to 0.3 ms with shared memory, about 120 ms uploaded. As a call's binary value: about 3.6 ms copied into the pool, 0.06 ms from <code>app.sharedBuffer()</code>.</p>
     </div>
 
 <pre>uniapi::Sink&amp; pixels = app.sink("pixels", 1920 * 1080 * 8, <span class="c">/*slots=*/</span>3);
@@ -1009,7 +1033,7 @@ pixels.publish(slot, w * h * 8, { path, width: w, height: h });</pre>
         <p><strong>Busy sides.</strong> A message that arrives while its receiver works waits for the work: C++ handlers and timers run on the UI thread (keep them short, or hand long work to a thread, see <a href="#threads">Threads</a>), and the page handles messages between its frames, so a page that animates a lot every frame handles input and messages later. A page that animates only what is in view keeps that short: in one, a key press reached C++ in 0.8 ms (median) instead of 13.</p>
         <p><strong>After a click or key.</strong> Chromium's scheduler normally holds the page's other tasks after an input until the next frame is drawn, so the input's own response paints first; C++'s messages wait with them, and C++'s answer to the click shows a frame later. uniapi turns that off on Windows by default: <code>AppOptions::deferTasksAfterInput</code> (C: <code>defer_tasks_after_input</code>) is <code>false</code>, and the engine starts with <code>--disable-features=DeferRendererTasksAfterInput</code>, joined to a <code>--disable-features</code> in <code>browserArguments</code>. Set it to <code>true</code> to keep Chromium's way. Linux (WebKitGTK) schedules its own way and ignores it.</p>
         <p><strong>Drawing.</strong> Whatever C++ sends, the screen shows it at the next frame, up to 16.7 ms later at 60 Hz: a key C++ lights in answer to a click is drawn about 12 ms after the click. Sound doesn't wait for that: an audio engine in C++ acts when the message arrives.</p>
-        <p><strong>Measuring.</strong> <code>build/uniapi_latency</code> runs the measures above on your machine: messages each way (idle, page busy, C++ busy; on a clock synced to C++'s, the fastest of 50 calls bounding its error) by itself, then C++'s answer to your clicks on its pad (timed from the input event's own time; with and without a screen change, with and without an animation). <code>--exit</code> runs the first part, prints it and closes; <code>--keep-defer</code> compares with Chromium's default; <code>--browser-arguments=...</code> passes engine switches. To time something of your own, take <code>event.timeStamp</code> at the input, a C++ clock in your handler, and sync the two clocks the same way (see <code>tests/latency/web/index.html</code>).</p>
+        <p><strong>Measuring.</strong> <code>build/uniapi_latency</code> runs the measures above on your machine: messages each way (idle, page busy, C++ busy; on a clock synced to C++'s, the fastest of 50 calls bounding its error) by itself, then C++'s answer to your clicks on its pad (timed from the input event's own time; with and without a screen change, with and without an animation). With <code>--binary</code> it measures binary data instead: values from 16 B to 768 MiB each way, as a call's argument and answer (copied once, or made in shared memory with <code>app.sharedBuffer</code> and <code>sharedBytes</code>) and through a sink's slot and a stream's (copied in or made there), how long a slot takes to be made, and on Windows the browser process's growth; printed, then it closes. <code>--exit</code> runs the first part, prints it and closes; <code>--keep-defer</code> compares with Chromium's default; <code>--browser-arguments=...</code> passes engine switches. To time something of your own, take <code>event.timeStamp</code> at the input, a C++ clock in your handler, and sync the two clocks the same way (see <code>tests/latency/web/index.html</code>).</p>
     </div>
 </section>
 
@@ -1394,6 +1418,20 @@ std::function&lt;void(const std::string&amp; page)&gt; onDisconnect;</pre>
             <div class="desc"><p>Whether a page is connected, its name (empty if none), and whether streams use shared memory (known once the web view exists; false for a page that fell back to fetching).</p></div>
         </div>
         <div class="entry">
+            <pre class="sig"><span class="ret">SharedBytes</span> sharedBytes(size_t size);</pre>
+            <div class="desc"><p>A writable buffer of <code>size</code> bytes in the page's shared memory (<a href="#bytes-shared">without a copy</a>), or ordinary memory where the page has none; empty for size 0. Fill it on any thread, then send it as a <code>Bytes</code>. See <a href="#ref-sharedbytes"><code>SharedBytes</code></a>.</p></div>
+        </div>
+        <div class="entry">
+            <pre class="sig"><span class="ret">TransferPool</span> transferPool() const;
+
+struct TransferPool {
+    size_t regions, bytes;           <span class="c">// the shared memory the pool has</span>
+    size_t freeRegions, freeBytes;   <span class="c">// of it, held by neither side: kept for the next values</span>
+    size_t pageHolds;                <span class="c">// pieces the page holds: values from C++, its sharedBuffer() memory</span>
+};</pre>
+            <div class="desc"><p>The <a href="#bytes-shared">transfer pool</a> now, for diagnostics and tests: all zero without shared memory. Free memory goes after <code>sharedTransferIdle</code> unused, or past <code>sharedTransferPool</code>; what the page holds goes when it lets go, or with the page.</p></div>
+        </div>
+        <div class="entry">
             <pre class="sig"><span class="ret">WebEngine</span> webEngine() const;
 struct WebEngine { std::string name, version, variant; };</pre>
             <div class="desc"><p>The web engine the app's pages run in and its version, for an About box or a bug report: <code>WebKitGTK</code> 2.50.1 on Linux (the library loaded at run time), <code>WebView2</code> 131.0.2903.86 on Windows (the installed runtime, so the Chromium version), <code>WebKit</code> 621.1.15 on macOS (the system's). On Windows the version is <code>""</code> until <code>run()</code> has started WebView2 (known in any handler, and from <code>onConnect</code> on). On Linux <code>variant</code> tells which WebKitGTK the program is built for, <code>API 6.0, GTK 4</code> or <code>API 4.1, GTK 3</code> (the same engine version comes in both); it is empty elsewhere. C: <code>uniapi_web_engine(app, &amp;info)</code> fills a <code>uniapi_web_engine_info</code>.</p></div>
@@ -1508,6 +1546,7 @@ struct WebEngine { std::string name, version, variant; };</pre>
 <span class="ret">Stream&amp;</span> stream(name, slotSize, slotCount);   <span class="ret">Sink&amp;</span> sink(name, slotSize, slotCount);   <span class="ret">bool</span> sendDom(write);
 std::function&lt;void(const std::string&amp;)&gt; onConnect, onDisconnect;
 <span class="ret">bool</span> connected() const;   <span class="ret">const std::string&amp;</span> page() const;   <span class="ret">bool</span> sharedMemory() const;
+<span class="ret">SharedBytes</span> sharedBytes(size_t size);   <span class="ret">TransferPool</span> transferPool() const;
 <span class="ret">void</span> setTitle(…);  setSize(…);  setFullscreen(…);  setTitleBar(…);  show();  hide();  setIcon(…);
 <span class="ret">bool</span> visible() const;</pre>
             <div class="desc"><p>As described for <a href="#ref-app"><code>App</code></a>, for this window's page. A further window's page calls its own window's functions, and the app's where its window has none of that name; the same for events.</p></div>
@@ -1547,7 +1586,9 @@ std::function&lt;void()&gt; onPlacementChanged;
                     <tr><td class="k">bool fullscreen</td><td class="k">false</td><td>Start in full screen (see <code>App::setFullscreen</code>)</td></tr>
                     <tr><td class="k">TitleBar titleBar</td><td class="k">System</td><td>Title bar and frame: the system's light or dark, or <code>Dark</code>/<code>Light</code> (see <code>App::setTitleBar</code>)</td></tr>
                     <tr><td class="k">bool showWhenReady</td><td class="k">false</td><td>The window appears when the page calls <code>app.show()</code> (or <code>App::show()</code>), not when its first page has loaded (see <code>App::show</code>)</td></tr>
-                    <tr><td class="k">bool sharedMemory</td><td class="k">true</td><td>Use shared memory for streams where supported. False forces the fetch fallback, for testing it, and on Linux also leaves JavaScriptCore's Gigacage on. No effect on macOS, which always fetches.</td></tr>
+                    <tr><td class="k">bool sharedMemory</td><td class="k">true</td><td>Use shared memory for streams, sinks and binary values where supported. False forces the fetch fallback (uploads and downloads), for testing it, and on Linux also leaves JavaScriptCore's Gigacage on. No effect on macOS, which always fetches.</td></tr>
+                    <tr><td class="k">size_t sharedTransferPool</td><td class="k">1 GiB</td><td>How much free shared memory each window keeps for the next binary values (<a href="#bytes-shared">the pool</a>): reused, memory written again costs a fraction of new memory. Past it the longest unused regions are closed; any free one unused for <code>sharedTransferIdle</code> is closed anyway.</td></tr>
+                    <tr><td class="k">std::chrono::milliseconds sharedTransferIdle</td><td class="k">10 s</td><td>How long a free region of that memory is kept unused before it is given back; the page gives back its unused <code>sharedBuffer()</code> memory likewise. Longer: a value made every so often (an export every 30 s) finds its memory written already; shorter: the memory back sooner.</td></tr>
                     <tr><td class="k">bool activate</td><td class="k">true</td><td>Give the window keyboard focus when it opens (and when <code>show()</code> brings it back). False shows it without taking focus from the app you're in; the tests use this when run with <code>--exit</code>.</td></tr>
                     <tr><td class="k">bool startHidden</td><td class="k">false</td><td>Open hidden: the window and its page are made and the page loads and runs, but nothing is on screen until <code>show()</code> (see <a href="#hiding">Hiding, showing and closing</a>). In C: <code>start_hidden</code>.</td></tr>
                     <tr><td class="k">bool strictCalls</td><td class="k">false</td><td>Calls to exposed functions with more arguments than the function takes, or an object field its parameter's type hasn't (a misspelled name), are rejected instead of let through (see <a href="#calls">Exposing C++ functions</a>). In C: <code>strict_calls</code>.</td></tr>
@@ -1605,7 +1646,7 @@ explicit Bytes(std::shared_ptr&lt;const std::vector&lt;uint8_t&gt;&gt; data);</p
 <span class="ret">const uint8_t*</span> begin() const;   <span class="ret">const uint8_t*</span> end() const;
 <span class="ret">const std::vector&lt;uint8_t&gt;&amp;</span> vector() const;</pre>
             <span class="tag any">any thread</span>
-            <div class="desc"><p>Read-only access to the bytes. Copies share one buffer, which lives as long as any copy does. A default-constructed <code>Bytes</code> is empty.</p></div>
+            <div class="desc"><p>Read-only access to the bytes. Copies share one buffer, which lives as long as any copy does. A default-constructed <code>Bytes</code> is empty. A <code>Bytes</code> from the page with shared memory is that memory (read-only for C++, not unchangeable: the page could write into it), given back to the page's pool when the last copy goes; <code>vector()</code> gives a copy of it, made on its first call, the one thing here that copies.</p></div>
         </div>
         <div class="entry">
             <pre class="sig"><span class="ret">void</span> from_json(const json&amp; value, Bytes&amp; bytes);   <span class="c">// value.get&lt;uniapi::Bytes&gt;()</span></pre>
@@ -1613,7 +1654,22 @@ explicit Bytes(std::shared_ptr&lt;const std::vector&lt;uint8_t&gt;&gt; data);</p
         </div>
         <div class="entry">
             <pre class="sig"><span class="ret">void</span> to_json(json&amp; value, const Bytes&amp; bytes);   <span class="c">// json(bytes), or a Bytes inside {...}</span></pre>
-            <div class="desc"><p>What putting a <code>Bytes</code> into JSON uses: a placeholder the page library turns into a <code>Uint8Array</code>, fetched once outside the JSON.</p></div>
+            <div class="desc"><p>What putting a <code>Bytes</code> into JSON uses: a one-time placeholder the page library turns into a <code>Uint8Array</code>, copied into the page's shared memory when the message is sent (not at all if it is there already), or fetched once without it.</p></div>
+        </div>
+    </div>
+
+    <div class="ref" id="ref-sharedbytes">
+        <div class="head">
+            <h3><code>class SharedBytes</code></h3>
+            <p>A buffer C++ fills and sends to the page without a copy, from <code>Window::sharedBytes(size)</code>. See <a href="#bytes-shared">Without a copy</a>.</p>
+        </div>
+        <div class="entry">
+            <pre class="sig"><span class="ret">uint8_t*</span> data() const;   <span class="ret">size_t</span> size() const;   <span class="ret">bool</span> empty() const;
+<span class="ret">uint8_t*</span> begin() const;   <span class="ret">uint8_t*</span> end() const;
+<span class="ret">Bytes</span> bytes() const;   operator Bytes() const;
+<span class="ret">void</span> to_json(json&amp; value, const SharedBytes&amp; bytes);</pre>
+            <span class="tag any">any thread</span>
+            <div class="desc"><p>Writable access to the memory, and a <code>Bytes</code> on that same memory to send (<code>json(shared)</code> does the same). Where the page has shared memory it is memory the page maps, and the page's <code>Uint8Array</code> is that memory itself; otherwise ordinary memory, sent as any <code>Bytes</code>. Once sent it is lent: don't write it again (the page may be reading it, and what the page writes lands here). Drop it and make another for the next value: the memory goes back to the window's pool once neither C++ (this object or a <code>Bytes</code> on it) nor the page has it, and the next <code>sharedBytes()</code> of about its size is that memory again. A default-constructed one is empty.</p></div>
         </div>
     </div>
 
@@ -1843,6 +1899,12 @@ sink.shared, sink.size</pre>
             <div class="desc"><p>Fills a sink's slots (<a href="#sinks">Sinks</a>). <code>acquire()</code> waits for a free slot (and for the sink, before C++ has made it) and gives its <code>buffer</code> (an <code>ArrayBuffer</code> of the slot size) and <code>bytes</code> (a <code>Uint8Array</code> over it): shared memory C++ reads in place where the platform supports it, a buffer of the page's own otherwise. <code>publish()</code> hands the first <code>size</code> bytes to C++ with <code>meta</code>, uploading them without shared memory; it throws <code>RangeError</code> for a size outside 0 to <code>sink.size</code>, and returns false (dropping the slot) if the sink was replaced since. Until C++ releases the slot, don't touch its buffer. <code>sink.shared</code>: true while this page writes into shared memory.</p></div>
         </div>
         <div class="entry">
+            <pre class="sig">await app.sharedBuffer(size) <span class="ret">→ Uint8Array</span>
+app.release(bytes) <span class="ret">→ boolean</span>
+await app.returned(bytes) <span class="ret">→ undefined</span></pre>
+            <div class="desc"><p><a href="#bytes-shared">Binary values without a copy.</a> <code>sharedBuffer()</code> gives <code>size</code> bytes of shared memory C++ reads as they are, to fill and pass anywhere a binary value goes (memory of the page's own without shared memory, uploaded when passed); it throws <code>RangeError</code> for a size that isn't a whole number of bytes. <code>release()</code> gives back, at once, a <code>Uint8Array</code> C++ sent (don't use it afterwards: on Windows it is empty then) or a <code>sharedBuffer()</code> (kept by the page library for the next <code>sharedBuffer()</code> of about its size); it returns false for memory of the page's own, which has nothing to give back. <code>returned()</code> resolves once C++ has let go of every value passed in that memory, so the page may write it again; at once if nothing is lent.</p></div>
+        </div>
+        <div class="entry">
             <pre class="sig">app.show()        <span class="ret">void</span></pre>
             <div class="desc"><p>Shows the window, kept invisible until the page is drawn when C++ set <code>AppOptions::showWhenReady</code>: call it once the page has built itself (after two animation frames, so it is on screen). Without that option the window appears when the page has loaded, and this does nothing.</p></div>
         </div>
@@ -1862,7 +1924,7 @@ app.capabilities  <span class="ret">{ sharedMemory: boolean }</span></pre>
         <ul>
             <li>Objects are opaque handles; callbacks are function pointers with a <code>void* user</code> you choose.</li>
             <li>JSON travels as UTF-8 text. The <code>uniapi_json_*</code> helpers read numbers, strings and booleans by JSON pointer (<code>"/0"</code>, <code>"/user/name"</code>) and quote strings, so small programs need no JSON library.</li>
-            <li>Binary data from the page arrives in a <code>uniapi_bytes</code> list, and in the JSON each value is <code>{"$bytes": index}</code>. To send binary data, put <code>uniapi_bytes_json(data, size)</code> into the JSON.</li>
+            <li>Binary data from the page arrives in a <code>uniapi_bytes</code> list, and in the JSON each value is <code>{"$bytes": index}</code>. To send binary data, put <code>uniapi_bytes_json(data, size)</code> into the JSON (one copy, into the page's shared memory), or fill the memory <code>uniapi_shared_bytes(app, size, &amp;data)</code> gives and put the JSON it returns (none).</li>
             <li>Strings the library returns are freed with <code>uniapi_free</code> (lists with <code>uniapi_free_list</code>). Failing functions return 0 or NULL and leave a message in <code>uniapi_last_error()</code>; no C++ exception ever reaches C.</li>
             <li>Threads as in C++: functions that only do something post themselves from another thread; those that answer something return 0 or NULL there, <code>uniapi_last_error()</code> naming them; <code>uniapi_on_ui_thread</code> says which. <code>uniapi_post</code> and <code>uniapi_reply_*</code> work from any thread.</li>
         </ul>
@@ -1900,7 +1962,7 @@ int main(void) {
                 <tr><td>Page calls C</td><td><code>uniapi_expose</code>, <code>uniapi_reply_resolve</code>, <code>uniapi_reply_reject</code> (<code>expose</code>, <code>Reply</code>)</td></tr>
                 <tr><td>C calls the page</td><td><code>uniapi_call</code> (<code>call</code>)</td></tr>
                 <tr><td>Events</td><td><code>uniapi_on</code>, <code>uniapi_emit</code></td></tr>
-                <tr><td>Binary data</td><td><code>uniapi_bytes_count</code>, <code>uniapi_bytes_data</code>, <code>uniapi_bytes_json</code> (<code>Bytes</code>)</td></tr>
+                <tr><td>Binary data</td><td><code>uniapi_bytes_count</code>, <code>uniapi_bytes_data</code>, <code>uniapi_bytes_json</code> (<code>Bytes</code>), <code>uniapi_shared_bytes</code>, <code>uniapi_window_shared_bytes</code> (<code>sharedBytes</code>), <code>uniapi_transfer_pool</code>, <code>uniapi_window_transfer_pool</code> (<code>transferPool</code>)</td></tr>
                 <tr><td>Connection</td><td><code>uniapi_on_connect</code>, <code>uniapi_on_disconnect</code>, <code>uniapi_connected</code>, <code>uniapi_shared_memory</code></td></tr>
                 <tr><td>Window and loop</td><td><code>uniapi_set_title</code>, <code>uniapi_set_size</code>, <code>uniapi_set_fullscreen</code>, <code>uniapi_fullscreen</code>, <code>uniapi_set_title_bar</code>, <code>uniapi_title_bar</code>, <code>uniapi_show</code>, <code>uniapi_hide</code>, <code>uniapi_visible</code>, <code>uniapi_on_close_requested</code>, <code>uniapi_set_icon</code>, <code>uniapi_every</code>, <code>uniapi_cancel</code>, <code>uniapi_post</code>, <code>uniapi_save_file_dialog</code>, <code>uniapi_open_file_dialog</code>, and with all the choices (<code>uniapi_dialog_options</code>: several <code>uniapi_file_filter</code>s, the folder it opens in) <code>uniapi_save_file_dialog_with</code>, <code>uniapi_open_file_dialog_with</code></td></tr>
                 <tr><td>Tray (<code>uniapi/tray.h</code>, <code>uniapi_tray</code>)</td><td><code>uniapi_tray_available</code>, <code>uniapi_tray_new</code>, <code>_free</code>, <code>_set_menu</code> (<code>uniapi_tray_item</code>: label, <code>UNIAPI_TRAY_SEPARATOR</code>/<code>_CHECKED</code>/<code>_DISABLED</code>, callback), <code>_set_icon</code>, <code>_set_tooltip</code>, <code>_on_click</code> (<code>uniapi::tray::Tray</code>)</td></tr>
@@ -1949,6 +2011,8 @@ int main(void) {
                 <tr><td>A DOM command fails (unknown ID, selector matches nothing)</td><td>The rest of that list is skipped; logged in the page's console</td></tr>
                 <tr><td>A DOM list is larger than 64 KB</td><td>Commands that don't fit are left out; <code>overflowed()</code> is true</td></tr>
                 <tr class="group"><td colspan="2">Binary data in calls and events</td></tr>
+                <tr><td>The page's shared memory for a binary value doesn't arrive</td><td>After <code>regionTimeout</code> the page fetches that value instead; binary values are uploaded and downloaded from then on. A warning is logged in the page's console</td></tr>
+                <tr><td>No shared memory can be made for a binary value</td><td>The free regions are closed and it is tried again; failing that, the value is uploaded or downloaded</td></tr>
                 <tr><td>The page can't fetch a <code>Bytes</code> C++ sent (e.g. the page is reloading)</td><td>A result rejects the call in the page; a call from C++ fails with that error in its <code>done</code>; an event is dropped and logged</td></tr>
                 <tr><td>A <code>Bytes</code> is put into JSON that is never sent</td><td>Its data is kept for at most a minute (or until the page goes away)</td></tr>
                 <tr><td>A <code>Bytes</code> parameter gets something else</td><td>Rejects: <code>expected binary data (an ArrayBuffer, typed array, DataView or Blob)</code></td></tr>
@@ -1975,13 +2039,18 @@ int main(void) {
             <thead><tr><th>Direction</th><th>Message</th><th>Meaning</th></tr></thead>
             <tbody>
                 <tr><td class="dir">page → app</td><td class="k">hello {page}</td><td>The page called <code>uniapi.connect()</code>; starts a new connection</td></tr>
-                <tr><td class="dir">app → page</td><td class="k">welcome {sharedMemory, streams, sinks, session}</td><td>The answer to <code>hello</code>; <code>session</code> names this connection's uploads. Lists each stream's <code>name, id, slots, shared</code> and each sink's <code>name, id, slots, size, shared, free</code> (the slots the page may fill). In shared mode one region per slot is shared too, tagged <code>{stream, id, slot}</code> (read-only) or <code>{sink, id, slot}</code> (writable)</td></tr>
+                <tr><td class="dir">app → page</td><td class="k">welcome {sharedMemory, streams, sinks, session, transferPool, transferIdle}</td><td>The answer to <code>hello</code>; <code>session</code> names this connection's uploads, <code>transferPool</code> and <code>transferIdle</code> (ms) are <code>AppOptions::sharedTransferPool</code> and <code>sharedTransferIdle</code>. Lists each stream's <code>name, id, slots, shared</code> and each sink's <code>name, id, slots, size, shared, free</code> (the slots the page may fill). In shared mode one region per slot is shared too, tagged <code>{stream, id, slot}</code> (read-only) or <code>{sink, id, slot}</code> (writable)</td></tr>
                 <tr><td class="dir">page → app</td><td class="k">ready {sharedMemory?}</td><td>Every shared region is mapped, or with <code>sharedMemory: false</code> the page gave up waiting and fetches; C++ runs <code>onConnect</code></td></tr>
-                <tr><td class="dir">page → app</td><td class="k">POST /uniapi/upload/&lt;session&gt;/&lt;n&gt;</td><td>Not a message: a request carrying one binary value, which the message that follows refers to as <code>{"$uniapi.upload": n}</code></td></tr>
-                <tr><td class="dir">page → app</td><td class="k">GET /uniapi/download/&lt;token&gt;</td><td>Not a message: fetches one <code>Bytes</code> C++ sent, once, for a placeholder <code>{"$uniapi.download": "&lt;token&gt;"}</code></td></tr>
-                <tr><td class="dir">both</td><td class="k">call {id, fn, args, uploads? | downloads?}</td><td>Run the named function; <code>args</code> is an array. <code>uploads: true</code> (page → app) means it contains upload placeholders, <code>downloads: true</code> (app → page) download placeholders</td></tr>
-                <tr><td class="dir">both</td><td class="k">result {id, ok, value | error, uploads? | downloads?}</td><td>The answer to the call with that <code>id</code>; placeholders as for <code>call</code></td></tr>
-                <tr><td class="dir">both</td><td class="k">event {name, data, uploads? | downloads?}</td><td>An event; placeholders as for <code>call</code></td></tr>
+                <tr><td class="dir">page → app</td><td class="k">POST /uniapi/upload/&lt;session&gt;/&lt;n&gt;</td><td>Not a message: a request carrying one binary value (without shared memory), which the message that follows refers to as <code>{"$uniapi.upload": n}</code></td></tr>
+                <tr><td class="dir">page → app</td><td class="k">GET /uniapi/download/&lt;token&gt;</td><td>Not a message: fetches one <code>Bytes</code> C++ sent (without shared memory), once, for a placeholder <code>{"$uniapi.download": "&lt;token&gt;"}</code></td></tr>
+                <tr><td class="dir">page → app</td><td class="k">lease {n, size}</td><td>The page wants a region of its window's transfer pool, to copy binary values into; it keeps and reuses it</td></tr>
+                <tr><td class="dir">app → page</td><td class="k">lease {n, id, size} | {n, failed: true}</td><td>The answer: the region is shared as handout <code>id</code>, tagged <code>{transfer: id}</code> (writable); failed, the value is uploaded</td></tr>
+                <tr><td class="dir">both</td><td class="k">done {transfer: [ids]}</td><td>Page → app: the page let go of these handouts (collected, <code>app.release</code>, a lease closed). App → page: C++ let go of the values the page passed in these handouts, once for each value</td></tr>
+                <tr><td class="dir">page → app</td><td class="k">unshared {transfers: true}</td><td>A handout never arrived: binary values are uploaded and downloaded from now on</td></tr>
+                <tr><td class="dir">page → app</td><td class="k">GET /uniapi/transfer/&lt;id&gt;</td><td>Not a message: a handout that didn't arrive within <code>regionTimeout</code>, fetched as a copy; ends that handout</td></tr>
+                <tr><td class="dir">both</td><td class="k">call {id, fn, args, uploads? | downloads?, regions?}</td><td>Run the named function; <code>args</code> is an array. <code>uploads: true</code> (page → app) means it contains upload placeholders, <code>downloads: true</code> (app → page) download placeholders, <code>regions: true</code> values in the transfer pool, <code>{"$uniapi.region": {id, offset, size}}</code> (id 0: empty)</td></tr>
+                <tr><td class="dir">both</td><td class="k">result {id, ok, value | error, uploads? | downloads?, regions?}</td><td>The answer to the call with that <code>id</code>; placeholders as for <code>call</code></td></tr>
+                <tr><td class="dir">both</td><td class="k">event {name, data, uploads? | downloads?, regions?}</td><td>An event; placeholders as for <code>call</code></td></tr>
                 <tr><td class="dir">app → page</td><td class="k">stream {stream: {name, id, slots, shared}}</td><td>A stream was created or replaced while a page is connected; in shared mode its regions are shared too</td></tr>
                 <tr><td class="dir">app → page</td><td class="k">frame {stream, id, slot, size, meta}</td><td>A slot is ready. In fetch mode the page then requests <code>/uniapi/stream/&lt;name&gt;/&lt;slot&gt;</code>. The page hands a stream's frames to its handler in the order they arrive, even when their bytes are ready out of order</td></tr>
                 <tr><td class="dir">page → app</td><td class="k">release {stream, id, slot}</td><td>The page is done with that slot; ignored if the stream was replaced since</td></tr>

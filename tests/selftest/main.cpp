@@ -17,6 +17,7 @@
 #include <uniapi/coro.hpp>
 #include <uniapi/uniapi.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -27,6 +28,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "../browser_memory.hpp"  // (last: it brings windows.h)
 
 UNIAPI_ASSETS(selftest_web);
 
@@ -52,6 +55,25 @@ uint64_t Checksum(const uniapi::Bytes& bytes) {
     uint64_t sum = 0;
     for (size_t i = 0; i < bytes.size(); ++i) sum += uint64_t(bytes.data()[i]) * (i % 251 + 1);
     return sum;
+}
+
+uniapi::Bytes PatternBytes(size_t size, int seed) {
+    std::vector<uint8_t> data(size);
+    for (size_t i = 0; i < size; ++i) data[i] = PatternByte(seed, i);
+    return uniapi::Bytes(std::move(data));
+}
+
+bool IsPattern(const uniapi::Bytes& bytes, size_t size, int seed) {
+    if (bytes.size() != size) return false;
+    for (size_t i = 0; i < size; ++i) {
+        if (bytes.data()[i] != PatternByte(seed, i)) return false;
+    }
+    return true;
+}
+
+std::string PoolText(const uniapi::TransferPool& pool) {
+    return std::to_string(pool.regions) + " regions (" + std::to_string(pool.freeRegions) + " free), " +
+           std::to_string(pool.bytes) + " bytes, the page holding " + std::to_string(pool.pageHolds);
 }
 
 std::string Describe(const uniapi::Result& r) {
@@ -86,6 +108,7 @@ private:
     void FillSink(const std::string& check, int count, int seed, json sizes, Done done);
     bool Publish(int seed, size_t size, bool hold);
     void CheckStreamStats(const std::string& name, Done done);
+    void CheckPoolEmpties(const std::string& name, Done done);
     uniapi::Task<> CoroutineChecks(Done done);
     uniapi::Task<> ThreadChecks(Done done);
     uniapi::Task<> TakeBackChecks(Done done);
@@ -116,6 +139,10 @@ private:
     int published_ = 0;  // frames published on stream_ to the current page
     Done onReconnect_;
     bool bytesGoneAfterAnswer_ = false;
+    uniapi::Bytes kept_;              // "keepBytes": binary data kept past its call
+    uniapi::Bytes acrossReload_;      // from the page, kept while it reloads
+    uniapi::SharedBytes sharedOut_;   // "sharedOut": sent to the page without a copy
+    BrowserMemory browser_;           // (Windows) the browser process's memory, for the large values
     bool iframeReachedCpp_ = false;  // see "calledFromIframe"
     bool sharedAtStart_ = false;  // shared memory was in use on the first page
     std::thread::id uiThread_ = std::this_thread::get_id();
@@ -166,6 +193,23 @@ void SelfTest::WaitUntil(std::function<bool()> condition, Done next) {
             next();
         }
     });
+}
+
+// Waits until the window's transfer pool has no shared memory left (a few times
+// sharedTransferIdle), then checks that and that the page keeps none either.
+void SelfTest::CheckPoolEmpties(const std::string& name, Done done) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    WaitUntil([this, deadline] { return app_.transferPool().regions == 0 || std::chrono::steady_clock::now() > deadline; },
+              [this, name, done] {
+                  const uniapi::TransferPool pool = app_.transferPool();
+                  app_.call("jsTransfers", json::array(), [this, name, pool, done](const uniapi::Result& r) {
+                      Check(name,
+                            pool.regions == 0 && pool.pageHolds == 0 && r.ok && r.value.value("leases", -1) == 0
+                                && r.value.value("arrived", -1) == 0 && r.value.value("lent", -1) == 0,
+                            PoolText(pool) + "; the page: " + Describe(r));
+                      done();
+                  });
+              });
 }
 
 void SelfTest::Finish(const std::string& failure) {
@@ -557,6 +601,21 @@ void SelfTest::ExposeFunctions() {
         }
     });
     app_.expose("bytesGoneAfterAnswer", [this] { return bytesGoneAfterAnswer_; });
+    // Binary data in shared memory: kept past the call (the page's writes show whether it was
+    // copied), and whether every byte is one value (for the large ones).
+    app_.expose("keepBytes", [this](uniapi::Bytes bytes) {
+        kept_ = std::move(bytes);
+        return kept_.size();
+    });
+    app_.expose("keptByte", [this](size_t i) { return i < kept_.size() ? int(kept_.data()[i]) : -1; });
+    app_.expose("dropKept", [this] { kept_ = uniapi::Bytes(); });
+    app_.expose("bytesAll", [](const uniapi::Bytes& bytes, int value) {
+        bool all = true;
+        for (size_t i = 0; all && i < bytes.size(); ++i) all = bytes.data()[i] == uint8_t(value);
+        return json{{"size", bytes.size()}, {"all", all}};
+    });
+    app_.expose("memMark", [this] { return browser_.Mark(); });
+    app_.expose("memPeak", [this] { return browser_.Peak(); });
     app_.on("log", [this](const json& data) {
         std::string entry = std::to_string(data.at("n").get<int>());
         if (data.contains("data")) entry += ":" + std::to_string(data.at("data").get<uniapi::Bytes>().size());
@@ -579,6 +638,24 @@ void SelfTest::ExposeFunctions() {
         std::thread([size, reply] { reply.resolve(uniapi::Bytes(std::vector<uint8_t>(size, 7))); }).detach();
     });
     app_.expose("echoBytes", [](uniapi::Bytes bytes) { return bytes; });
+    // SharedBytes: made in the window's pool, kept here to see the page's writes and to know it
+    // when it comes back.
+    app_.expose("sharedOut", [this](size_t size, int seed) {
+        sharedOut_ = app_.sharedBytes(size);
+        for (size_t i = 0; i < size; ++i) sharedOut_.data()[i] = PatternByte(seed, i);
+        return sharedOut_.bytes();
+    });
+    app_.expose("sharedOutByte", [this](size_t i) { return i < sharedOut_.size() ? int(sharedOut_.data()[i]) : -1; });
+    app_.expose("isSharedOut", [this](const uniapi::Bytes& bytes) {
+        return bytes.data() == sharedOut_.data() && bytes.size() == sharedOut_.size();
+    });
+    app_.expose("dropSharedOut", [this] { sharedOut_ = uniapi::SharedBytes(); });
+    app_.expose("makeFilled", [](size_t size, int value) { return uniapi::Bytes(std::vector<uint8_t>(size, uint8_t(value))); });
+    app_.expose("sharedFilled", [this](size_t size, int value) {
+        uniapi::SharedBytes bytes = app_.sharedBytes(size);
+        std::fill(bytes.begin(), bytes.end(), uint8_t(value));
+        return bytes.bytes();
+    });
 
     // Coroutines (C++20): exposed functions that return uniapi::Task.
     app_.expose("coroAdd", [this](int a, int b) -> uniapi::Task<int> {
@@ -955,9 +1032,13 @@ void SelfTest::AddSteps() {
         app_.call("sinkBench", json::array({"bench", kBenchFrames, kBenchBytes}), [this, done](const uniapi::Result& r) {
             Check("the speed test runs", r.ok, Describe(r));
             if (r.ok) {
+                const bool transfers = r.value.value("transfers", false);
                 Note("8 MB frames, page to C++: sink " + r.value.value("sink", json()).dump() + " ms a frame (" +
                      (r.value.value("shared", false) ? "shared memory, no copy" : "uploaded") + "), Bytes " +
-                     r.value.value("bytes", json()).dump() + " ms a frame (uploaded)");
+                     r.value.value("bytes", json()).dump() + " ms a frame (" +
+                     (transfers ? "copied into shared memory" : "uploaded") + "), sharedBuffer " +
+                     r.value.value("sharedBuffer", json()).dump() + " ms a frame (" +
+                     (transfers ? "shared memory, no copy" : "uploaded") + ")");
             }
             done();
         });
@@ -1001,28 +1082,59 @@ void SelfTest::AddSteps() {
         });
     });
 
+    // The page goes with binary values on their way both ways: C++ keeps one the page sent, the
+    // page holds two from C++, a call carrying one is never answered and an event with one is
+    // still travelling. The page's shared memory goes with it; what C++ keeps stays.
     Step("Reloading the page", [this](Done done) {
-        auto result = std::make_shared<uniapi::Result>();
-        auto answered = std::make_shared<bool>(false);
-        app_.call("never", json::array(), [result, answered](const uniapi::Result& r) {
-            *result = r;
-            *answered = true;
-        });
-        const int disconnectsBefore = disconnects_;
-        onReconnect_ = [this, result, answered, disconnectsBefore, done] {
-            Check("pending calls fail when the page goes away",
-                  *answered && !result->ok && result->error == "the page closed", Describe(*result));
-            Check("onDisconnect fires once", disconnects_ == disconnectsBefore + 1,
-                  std::to_string(disconnects_ - disconnectsBefore));
-            Check("the reloaded page connects again", app_.connected() && app_.page() == "selftest");
-            published_ = 0;
-            app_.call("pageInfo", json::array(), [this, done](const uniapi::Result& r) {
-                Check("calls reach the new page", r.ok && r.value.value("search", "") == "?reloaded=1",
-                      Describe(r));
-                done();
+        app_.call("jsMakeBytes", json::array({70000, 23}), [this, done](const uniapi::Result& made) {
+            try {
+                acrossReload_ = made.value.get<uniapi::Bytes>();
+            } catch (const std::exception&) {
+            }
+            uniapi::SharedBytes shared = app_.sharedBytes(3000);
+            std::fill(shared.begin(), shared.end(), uint8_t(5));
+            app_.call("jsHoldBytes", json::array({PatternBytes(50000, 24), shared.bytes()}),
+                      [this, done](const uniapi::Result& held) {
+                const uniapi::TransferPool before = app_.transferPool();
+                Check("before it goes, C++ keeps a value from the page and the page two from C++",
+                      IsPattern(acrossReload_, 70000, 23) && held.ok && held.value == json(2)
+                          && (!app_.sharedMemory() || before.pageHolds >= 2),
+                      Describe(held) + "; " + PoolText(before));
+                auto result = std::make_shared<uniapi::Result>();
+                auto answered = std::make_shared<bool>(false);
+                app_.call("never", json::array({PatternBytes(20000, 25)}), [result, answered](const uniapi::Result& r) {
+                    *result = r;
+                    *answered = true;
+                });
+                const int disconnectsBefore = disconnects_;
+                onReconnect_ = [this, result, answered, disconnectsBefore, done] {
+                    Check("pending calls fail when the page goes away",
+                          *answered && !result->ok && result->error == "the page closed", Describe(*result));
+                    Check("onDisconnect fires once", disconnects_ == disconnectsBefore + 1,
+                          std::to_string(disconnects_ - disconnectsBefore));
+                    Check("the reloaded page connects again", app_.connected() && app_.page() == "selftest");
+                    const uniapi::TransferPool after = app_.transferPool();
+                    Check("the old page's shared memory went with it (TransferPool::pageHolds 0)",
+                          after.pageHolds == 0, PoolText(after));
+                    Check("a value C++ kept from the old page stays intact", IsPattern(acrossReload_, 70000, 23),
+                          "size " + std::to_string(acrossReload_.size()));
+                    published_ = 0;
+                    app_.call("pageInfo", json::array(), [this, done](const uniapi::Result& r) {
+                        Check("calls reach the new page", r.ok && r.value.value("search", "") == "?reloaded=1",
+                              Describe(r));
+                        app_.call("jsBytesInfoReleased", json::array({acrossReload_}),
+                                  [this, done](const uniapi::Result& r) {
+                            const json expected = {{"size", 70000}, {"sum", Checksum(acrossReload_)}};
+                            Check("...and goes on to the new page", r.ok && r.value == expected, Describe(r));
+                            acrossReload_ = uniapi::Bytes();
+                            done();
+                        });
+                    });
+                };
+                app_.emit("flood", json{{"data", PatternBytes(30000, 26)}});
+                app_.navigate("/index.html?reloaded=1");
             });
-        };
-        app_.navigate("/index.html?reloaded=1");
+        });
     });
 
     Step("Streams on the reloaded page", [this](Done done) {
@@ -1039,6 +1151,80 @@ void SelfTest::AddSteps() {
         FillSink("slots from the new page arrive intact", 4, 5000, json::array({1000, 4096}), [this, done] {
             Check("Sink::shared() matches App::sharedMemory()", sink_->shared() == app_.sharedMemory());
             done();
+        });
+    });
+
+    // Shared memory neither side holds is given back once unused for sharedTransferIdle (0.3 s
+    // here): the page's idle leases, then C++'s free regions.
+    Step("Binary values: the pool gives its memory back", [this](Done done) {
+        app_.call("poolRoundTrip", json::array(), [this, done](const uniapi::Result& r) {
+            const json expected = {{"toCpp", json::array({65536, 100000})}, {"made", true}, {"filled", true}};
+            Check("values both ways, each given back when done", r.ok && r.value == expected, Describe(r));
+            const uniapi::TransferPool busy = app_.transferPool();
+            if (app_.sharedMemory()) {
+                Check("they went through the pool's shared memory (TransferPool::regions)", busy.regions >= 1,
+                      PoolText(busy));
+            } else {
+                Check("without shared memory the pool stays empty", busy.regions == 0 && busy.pageHolds == 0,
+                      PoolText(busy));
+            }
+            CheckPoolEmpties("unused for sharedTransferIdle, the memory is given back: the page's, then C++'s", done);
+        });
+    });
+
+    // The page reloads itself while binary values travel both ways: its calls carrying values to
+    // C++, and C++'s events with values (copied, and SharedBytes) until it hears the page went.
+    // Nothing is left over: the new page holds none of it, keeps no shared memory meant for the
+    // old one, values work both ways, and the pool empties.
+    Step("The page reloads itself with values on their way", [this](Done done) {
+        const int disconnectsBefore = disconnects_;
+        auto flood = std::make_shared<int>(0);
+        auto sent = std::make_shared<int>(0);
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        *flood = app_.every(1ms, [this, flood, sent, disconnectsBefore, until] {
+            if (finished_ || disconnects_ != disconnectsBefore || std::chrono::steady_clock::now() > until) {
+                app_.cancel(*flood);
+                return;
+            }
+            if (!app_.connected()) return;
+            for (int k = 0; k < 3; ++k) {
+                uniapi::SharedBytes made = app_.sharedBytes(40000);
+                std::fill(made.begin(), made.end(), uint8_t(*sent));
+                app_.emit("flood", json{{"data", PatternBytes(120000, *sent)}, {"made", made.bytes()}});
+                ++*sent;
+            }
+        });
+        onReconnect_ = [this, sent, done] {
+            Note(std::to_string(*sent) + " events with values sent to the page as it reloaded");
+            const auto settle = std::chrono::steady_clock::now() + 200ms;  // stragglers to the old page
+            WaitUntil([settle] { return std::chrono::steady_clock::now() >= settle; }, [this, done] {
+                const uniapi::TransferPool pool = app_.transferPool();
+                Check("the new page holds none of the old page's shared memory (TransferPool::pageHolds 0)",
+                      pool.pageHolds == 0, PoolText(pool));
+                app_.call("jsTransfers", json::array(), [this, done](const uniapi::Result& r) {
+                    Check("...and keeps none meant for the old page",
+                          r.ok && r.value.value("arrived", -1) == 0 && r.value.value("leases", -1) == 0
+                              && r.value.value("lent", -1) == 0,
+                          Describe(r));
+                    const uniapi::Bytes out = PatternBytes(40000, 27);
+                    app_.call("jsBytesInfoReleased", json::array({out}), [this, out, done](const uniapi::Result& r) {
+                        const json expected = {{"size", out.size()}, {"sum", Checksum(out)}};
+                        Check("values reach the new page", r.ok && r.value == expected, Describe(r));
+                        app_.call("jsMakeBytes", json::array({30000, 28}), [this, done](const uniapi::Result& r) {
+                            bool ok = false;
+                            try {
+                                ok = IsPattern(r.value.get<uniapi::Bytes>(), 30000, 28);
+                            } catch (const std::exception&) {
+                            }
+                            Check("...and come from it", ok, Describe(r).substr(0, 200));
+                            CheckPoolEmpties("then the pool empties", done);
+                        });
+                    });
+                });
+            });
+        };
+        app_.call("jsReloadMidTraffic", json::array(), [this](const uniapi::Result& r) {
+            Check("the page sends values, then reloads itself", r.ok && r.value == json(true), Describe(r));
         });
     });
 
@@ -1097,6 +1283,40 @@ void SelfTest::AddSteps() {
         });
     });
 
+    // This page (?regions=later) ignores the transfer pool's handouts too: binary values in calls
+    // are fetched instead (and downloaded and uploaded once the page gave up on them).
+    Step("Binary values whose shared memory never arrives", [this](Done done) {
+        auto remaining = std::make_shared<int>(3);
+        auto one = [remaining, done] {
+            if (--*remaining == 0) done();
+        };
+        for (int k = 0; k < 2; ++k) {
+            std::vector<uint8_t> data(3000 + size_t(k));
+            for (size_t i = 0; i < data.size(); ++i) data[i] = PatternByte(40 + k, i);
+            const uniapi::Bytes sent(std::move(data));
+            app_.call("jsBytesInfo", json::array({sent}), [this, sent, one, k](const uniapi::Result& r) {
+                const json expected = {{"isBytes", true}, {"size", sent.size()}, {"sum", Checksum(sent)}};
+                Check(k == 0 ? "Bytes reach a page that ignores its shared memory"
+                             : "...and the next ones too", r.ok && r.value == expected, Describe(r));
+                one();
+            });
+        }
+        app_.call("jsMakeBytes", json::array({3000, 42}), [this, one](const uniapi::Result& r) {
+            bool ok = false;
+            std::string detail = Describe(r).substr(0, 200);
+            try {
+                const uniapi::Bytes bytes = r.value.get<uniapi::Bytes>();
+                ok = bytes.size() == 3000;
+                for (size_t i = 0; ok && i < bytes.size(); ++i) ok = bytes.data()[i] == PatternByte(42, i);
+                detail = "size " + std::to_string(bytes.size());
+            } catch (const std::exception& e) {
+                detail = e.what();
+            }
+            Check("binary data from that page reaches C++", ok, detail);
+            one();
+        });
+    });
+
     Step("Sinks without shared memory", [this](Done done) {
         onReconnect_ = [this, done] {
             FillSink("slots arrive intact through uploads", 4, 7000, json::array({8192, 1}), [this, done] {
@@ -1136,6 +1356,8 @@ int main() {
     options.width = 720;
     options.height = 820;
     options.sharedMemory = shared;
+    // Shared memory unused for 0.3 s is given back (10 s by default): the test waits for it.
+    options.sharedTransferIdle = 300ms;
     // Run by ctest (--exit): don't take keyboard focus from whatever you're doing.
     options.activate = keepOpen;
     uniapi::App app(options);

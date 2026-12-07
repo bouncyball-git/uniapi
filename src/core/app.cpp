@@ -16,16 +16,24 @@
 //                 release {stream, id, slot}       the page is done with a slot
 //                 unshared {stream, id} | {sink, id}  a later stream's or sink's regions never
 //                                        came; it fetches (a stream) or uploads (a sink)
+//                 unshared {transfers: true}   a handout never came: binary values are
+//                                        uploaded and downloaded from now on
 //                 put {sink, id, slot, size, meta, uploads?, data?}   the page filled a sink's
 //                                        slot (data: its bytes, uploaded, without shared memory)
-//   app -> page   welcome {sharedMemory, streams, sinks, session}  answer to hello; shared
-//                                        regions follow
+//                 lease {n, size}        the page wants a region of the transfer pool to write
+//                                        binary values into (see below)
+//                 done {transfer: [h]}   the page let go of these handouts (below)
+//   app -> page   welcome {sharedMemory, streams, sinks, session, transferPool, transferIdle}
+//                                        answer to hello; shared regions follow
 //                 stream {stream: {name, id, slots, shared}}   created or replaced
 //                 sink {sink: {name, id, slots, size, shared, free}}   created or replaced
 //                 free {sink, id, slot}  C++ is done with a sink's slot (or refused it)
 //                 call / result / event  as above, the other way, with downloads? for uploads?
 //                 frame {stream, id, slot, size, meta}   a slot is ready (the page calls the
 //                                        stream's handler in the order the frames were sent)
+//                 lease {n, id, size} | {n, failed: true}   answer to lease: the handout
+//                 done {transfer: [h]}   C++ let go of the values the page passed in these
+//                                        handouts (once for each value)
 // A stream may reach several windows' pages (Stream::addWindow): each gets the same frames, in
 // its own messages, and the slot is free again once every page it went to released it.
 // Every stream gets a new id when it is created or replaced, so messages about a replaced
@@ -51,19 +59,45 @@
 // created later it fetches that frame and sends unshared. The core serves fetches of shared
 // slots too, and App::sharedMemory() / Stream::shared() report what the page really uses.
 //
-// Binary data from the page (an ArrayBuffer, typed array or Blob in a call's arguments or an
-// event's data) doesn't go into the JSON. The page POSTs each value to
+// Binary values (an ArrayBuffer, typed array, DataView or Blob from the page; a Bytes from C++) in
+// calls, results and events don't go into the JSON. Where the page has shared memory they go
+// through each window's transfer pool: regions C++ makes (only the host can) and shares
+// read-write with that page, tagged {transfer: h}. Every time a region is shared with the page
+// it is a new handout h (ids from the streams' counter), which the page holds as an ArrayBuffer
+// until it lets go (done; on Windows also releaseBuffer). A value in a region is the placeholder
+// {"$uniapi.region": {id: h, offset, size}} (id 0: empty), and its message gets "regions": true.
+//   - To the page: Bytes' to_json keeps the value under a random string token and writes
+//     {"$uniapi.download": "<token>"}; Send swaps that for a handout: the Bytes' own region if it
+//     is one of this window's that the page doesn't write into (no copy: Window::sharedBytes, or
+//     a value C++ sent that the page passed back), else a free region the value is copied into
+//     (also a value from the page's lease or sharedBuffer() sent back, which the page writes
+//     again once C++ lets go). The page's Uint8Array is a view of the handout's
+//     ArrayBuffer, and the page lets go when that is collected (a FinalizationRegistry) or
+//     app.release(). A region that doesn't arrive within regionTimeout: the page fetches
+//     /uniapi/transfer/<h> instead, which ends that handout.
+//   - From the page: the page writes the value into a lease (lease {n, size}: a handout it keeps
+//     and reuses) or passes a handout's buffer as it is (app.sharedBuffer(), or a value C++
+//     sent). C++ swaps each placeholder for {"$uniapi.bytes": <random token>}, kept until the
+//     call is answered (or the event handler returns), as an upload's below; the Bytes is the
+//     region itself. Once no Bytes on a region is left, C++ sends done with the handouts it came
+//     through, so the page writes them again (a call's arguments let go before its result).
+//   A region goes back to the pool when neither side holds it, and is closed when unused for
+//   AppOptions::sharedTransferIdle (transferIdle, ms: the page closes its idle leases likewise) or
+//   when the free ones pass AppOptions::sharedTransferPool (transferPool), the longest unused
+//   first.
+//
+// Without shared memory (macOS, sharedMemory off, a page that gave up on it, a region that can't
+// be had) values are uploaded and downloaded instead. The page POSTs each value to
 // /uniapi/upload/<session>/<n> and puts {"$uniapi.upload": n} in its place; once the uploads
 // are done it sends the message with "uploads": true. The core swaps each placeholder for
 // {"$uniapi.bytes": <random token>} and keeps the data under that token until the call is
 // answered (or the event handler returns); Bytes' from_json looks it up. The session (one per
 // page connection) keeps a reloaded page's uploads apart from the previous page's. A result
-// (page -> app) carries uploads the same way.
+// (page -> app) carries uploads the same way. To the page, a message with a download placeholder
+// left in it gets "downloads": true; the page fetches /uniapi/download/<token> (once) for each,
+// replaces it with a Uint8Array, and only then handles the message.
 //
-// Binary data to the page: Bytes' to_json keeps the data under a random string token and
-// writes {"$uniapi.download": "<token>"}. A message containing one gets "downloads": true; the
-// page fetches /uniapi/download/<token> (once) for each, replaces it with a Uint8Array, and
-// only then handles the message. Messages after it wait, so their order is kept.
+// Either way, messages after one whose values aren't there yet wait, so their order is kept.
 
 #include "core/asset_bytes.hpp"
 #include "core/backend.hpp"
@@ -107,7 +141,19 @@ constexpr char kUploadKey[] = "$uniapi.upload";  // placeholder from the page: {
 constexpr char kBytesKey[] = "$uniapi.bytes";    // after the core took the data: {key: token}
 constexpr char kDownloadKey[] = "$uniapi.download";  // C++ to page: {key: "<token>"}
 constexpr std::string_view kDownloadPrefix = "/uniapi/download/";
+constexpr char kRegionKey[] = "$uniapi.region";  // a value in the transfer pool: {key: {id, offset, size}}
+constexpr std::string_view kTransferPrefix = "/uniapi/transfer/";
 constexpr int kMaxSlots = 64;
+// The transfer pool: region sizes are rounded up to these steps (the small one below the large
+// one), and a free region is closed after AppOptions::sharedTransferIdle unused (checked a fifth
+// of that apart, at most kTransferCheck).
+constexpr size_t kTransferSmall = 64 * 1024;
+constexpr size_t kTransferLarge = 1024 * 1024;
+constexpr auto kTransferCheck = std::chrono::milliseconds(2000);
+
+std::chrono::milliseconds TransferIdle(const AppOptions& options) {
+    return std::max(options.sharedTransferIdle, std::chrono::milliseconds(0));
+}
 
 const char* MimeTypeFor(std::string_view path) {
     static const struct { const char* extension; const char* type; } kTypes[] = {
@@ -237,12 +283,11 @@ void RunGuarded(const char* what, F&& fn) {
 }
 
 // Binary data from the page by token, for Bytes' from_json, which has nothing but the JSON to
-// go on. Tokens are random, so page data can't name one; any thread may read.
+// go on. Tokens are random, so page data can't name one; any thread may read. Values leave it
+// outside the lock: the last Bytes on a region tells its window (which may send a message).
 class BytesRegistry {
 public:
-    using Data = std::shared_ptr<const std::vector<uint8_t>>;
-
-    uint64_t Add(Data data) {
+    uint64_t Add(Bytes data) {
         std::lock_guard<std::mutex> lock(mutex_);
         uint64_t token;
         do {
@@ -251,21 +296,30 @@ public:
         entries_.emplace(token, std::move(data));
         return token;
     }
-    Data Find(uint64_t token) {
+    std::optional<Bytes> Find(uint64_t token) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = entries_.find(token);
-        return it == entries_.end() ? nullptr : it->second;
+        if (it == entries_.end()) return std::nullopt;
+        return it->second;
     }
     void Remove(const std::vector<uint64_t>& tokens) {
         if (tokens.empty()) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (uint64_t token : tokens) entries_.erase(token);
+        std::vector<Bytes> gone;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (uint64_t token : tokens) {
+                auto it = entries_.find(token);
+                if (it == entries_.end()) continue;
+                gone.push_back(std::move(it->second));
+                entries_.erase(it);
+            }
+        }
     }
 
 private:
     std::mutex mutex_;
     std::mt19937_64 random_{std::random_device{}()};
-    std::unordered_map<uint64_t, Data> entries_;
+    std::unordered_map<uint64_t, Bytes> entries_;
 };
 
 BytesRegistry& Registry() {
@@ -273,19 +327,24 @@ BytesRegistry& Registry() {
     return registry;
 }
 
-// Binary data C++ sends to the page (a Bytes in JSON), kept under a random token until the
-// page fetches /uniapi/download/<token>, once. String tokens: JavaScript numbers can't hold 64
-// bits. Data nobody fetches (the page went away, or JSON built but never sent) is dropped when
-// the page ends; entries older than a minute are also pruned whenever new data is added.
+// Binary data C++ sends to the page (a Bytes in JSON), kept under a random token until Send puts
+// it into the transfer pool, or the page fetches /uniapi/download/<token>, once. String tokens:
+// JavaScript numbers can't hold 64 bits. Data nobody takes (the page went away, or JSON built
+// but never sent) is dropped when the page ends; entries older than a minute are also pruned
+// whenever new data is added. Values leave it outside the lock, as BytesRegistry's.
 class Downloads {
 public:
-    using Data = std::shared_ptr<const std::vector<uint8_t>>;
-
-    std::string Add(Data data) {
+    std::string Add(Bytes data) {
+        std::vector<Entry> pruned;
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now = std::chrono::steady_clock::now();
         for (auto it = entries_.begin(); it != entries_.end();) {
-            it = now - it->second.created > std::chrono::minutes(1) ? entries_.erase(it) : std::next(it);
+            if (now - it->second.created > std::chrono::minutes(1)) {
+                pruned.push_back(std::move(it->second));
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
         }
         std::string token;
         do {
@@ -295,13 +354,13 @@ public:
             token = text;
         } while (entries_.count(token));
         entries_.emplace(token, Entry{std::move(data), now});
-        return token;
+        return token;  // (the lock goes before `pruned`)
     }
-    Data Take(const std::string& token) {
+    std::optional<Bytes> Take(const std::string& token) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = entries_.find(token);
-        if (it == entries_.end()) return nullptr;
-        Data data = std::move(it->second.data);
+        if (it == entries_.end()) return std::nullopt;
+        Bytes data = std::move(it->second.data);
         entries_.erase(it);
         return data;
     }
@@ -310,13 +369,14 @@ public:
         return entries_.empty();
     }
     void Clear() {
+        std::unordered_map<std::string, Entry> gone;
         std::lock_guard<std::mutex> lock(mutex_);
-        entries_.clear();
+        gone.swap(entries_);
     }
 
 private:
     struct Entry {
-        Data data;
+        Bytes data;
         std::chrono::steady_clock::time_point created;
     };
     std::mutex mutex_;
@@ -372,21 +432,69 @@ std::string commandLine() {
 // ----------------------------------------------------------------------------------------
 // Bytes
 
-Bytes::Bytes(std::vector<uint8_t> data)
-    : data_(std::make_shared<const std::vector<uint8_t>>(std::move(data))) {}
+// The library's way to a Bytes' owner and to the constructors that take one.
+struct detail::BytesAccess {
+    static Bytes Make(std::shared_ptr<const BytesOwner> owner, const uint8_t* data, size_t size) {
+        return Bytes(std::move(owner), data, size);
+    }
+    static SharedBytes MakeShared(std::shared_ptr<const BytesOwner> owner, uint8_t* data, size_t size) {
+        return SharedBytes(std::move(owner), data, size);
+    }
+    static const BytesOwner* Owner(const Bytes& bytes) { return bytes.owner_.get(); }
+    static const std::shared_ptr<const BytesOwner>& KeepAlive(const Bytes& bytes) { return bytes.owner_; }
+};
+
+namespace {
+
+// A Bytes' memory: a vector of its own (writable for SharedBytes without shared memory).
+class VectorOwner final : public detail::BytesOwner {
+public:
+    explicit VectorOwner(std::vector<uint8_t> data) : data_(std::move(data)) {}
+    const std::vector<uint8_t>& vector() const override { return data_; }
+    uint8_t* Data() { return data_.data(); }
+
+private:
+    std::vector<uint8_t> data_;
+};
+
+// A Bytes' memory: a vector shared with whoever made it.
+class SharedVectorOwner final : public detail::BytesOwner {
+public:
+    explicit SharedVectorOwner(std::shared_ptr<const std::vector<uint8_t>> data) : data_(std::move(data)) {}
+    const std::vector<uint8_t>& vector() const override { return *data_; }
+
+private:
+    std::shared_ptr<const std::vector<uint8_t>> data_;
+};
+
+Bytes VectorBytes(std::vector<uint8_t> data) {
+    auto owner = std::make_shared<VectorOwner>(std::move(data));
+    const std::vector<uint8_t>& kept = owner->vector();
+    return detail::BytesAccess::Make(std::move(owner), kept.data(), kept.size());
+}
+
+}  // namespace
+
+Bytes::Bytes(std::shared_ptr<const std::vector<uint8_t>> data) {
+    if (!data) return;
+    const uint8_t* bytes = data->data();
+    const size_t size = data->size();
+    *this = Bytes(std::make_shared<SharedVectorOwner>(std::move(data)), bytes, size);
+}
+
+Bytes::Bytes(std::vector<uint8_t> data) : Bytes(VectorBytes(std::move(data))) {}
 
 Bytes::Bytes(const void* data, size_t size)
-    : data_(std::make_shared<const std::vector<uint8_t>>(static_cast<const uint8_t*>(data),
-                                                         static_cast<const uint8_t*>(data) + size)) {}
+    : Bytes(VectorBytes(std::vector<uint8_t>(static_cast<const uint8_t*>(data),
+                                             static_cast<const uint8_t*>(data) + size))) {}
 
 const std::vector<uint8_t>& Bytes::vector() const {
     static const std::vector<uint8_t> empty;
-    return data_ ? *data_ : empty;
+    return owner_ ? owner_->vector() : empty;
 }
 
 void to_json(json& value, const Bytes& bytes) {
-    auto data = bytes.data_ ? bytes.data_ : std::make_shared<const std::vector<uint8_t>>();
-    value = json{{kDownloadKey, DownloadRegistry().Add(std::move(data))}};
+    value = json{{kDownloadKey, DownloadRegistry().Add(bytes)}};
 }
 
 void from_json(const json& value, Bytes& bytes) {
@@ -394,7 +502,7 @@ void from_json(const json& value, Bytes& bytes) {
         auto it = value.find(kBytesKey);
         if (it != value.end() && it->is_number_unsigned()) {
             if (auto data = Registry().Find(it->get<uint64_t>())) {
-                bytes = Bytes(std::move(data));
+                bytes = std::move(*data);
                 return;
             }
             throw std::invalid_argument(
@@ -601,6 +709,74 @@ private:
     detail::Backend& backend_;
 };
 
+// --- The transfer pool: binary values in shared memory (see the notes at the top) ---
+
+// One region of a window's pool. It holds one value at a time, and is free (to reuse or close)
+// when neither side holds it.
+struct Transfer {
+    std::shared_ptr<detail::SharedRegion> region;
+    int app = 0;   // C++'s holds on it: RegionHolds (each Bytes or SharedBytes made on it)
+    int page = 0;  // its handouts the page hasn't let go of
+    int leases = 0;  // of those, leases: the page writes into the region (see PlaceValue)
+    // The handouts the page passed values through, once for each, since C++ last let go: the
+    // done that tells the page it may write them again.
+    std::vector<uint64_t> passed;
+    std::chrono::steady_clock::time_point freeSince;
+    bool Free() const { return app == 0 && page == 0; }
+};
+
+// A region shared with the page (it holds an ArrayBuffer of it): which region, and the value's
+// place in it (for a lease: all of it).
+struct Handout {
+    uint64_t region = 0;
+    size_t offset = 0;
+    size_t size = 0;
+    bool lease = false;  // the page writes values into it (a lease, a sharedBuffer())
+};
+
+// What keeps a region's memory for a Bytes or SharedBytes on it, on any thread. When the last
+// one goes the window hears it on the UI thread (posted from elsewhere), and the memory is let
+// go there: shared regions are web view objects.
+class RegionHold final : public detail::BytesOwner {
+public:
+    RegionHold(std::shared_ptr<detail::SharedRegion> memory, std::weak_ptr<Window::Impl> window,
+               std::weak_ptr<App::Impl> program, uint64_t id, size_t offset, size_t size)
+        : memory(std::move(memory)), window(std::move(window)), program(std::move(program)), id(id),
+          offset(offset), size(size) {}
+    ~RegionHold() override;  // (after Window::Impl)
+    bool region() const override { return true; }
+    const std::vector<uint8_t>& vector() const override {
+        std::call_once(copied_, [this] { copy_.assign(memory->data + offset, memory->data + offset + size); });
+        return copy_;
+    }
+
+    std::shared_ptr<detail::SharedRegion> memory;
+    const std::weak_ptr<Window::Impl> window;
+    const std::weak_ptr<App::Impl> program;
+    const uint64_t id;  // the region's, in its window's pool
+    const size_t offset;
+    const size_t size;
+
+private:
+    mutable std::once_flag copied_;
+    mutable std::vector<uint8_t> copy_;
+};
+
+// A region's size for a value of `size` bytes: rounded up (0 if that overflows).
+size_t RegionSize(size_t size) {
+    const size_t step = size < kTransferLarge ? kTransferSmall : kTransferLarge;
+    if (size > SIZE_MAX - step) return 0;
+    return std::max(kTransferSmall, (size + step - 1) / step * step);
+}
+
+// A whole number in a message, or nothing (absent, negative, not a number).
+std::optional<uint64_t> Unsigned(const json& object, const char* key) {
+    if (!object.is_object()) return std::nullopt;
+    auto it = object.find(key);
+    if (it == object.end() || !it->is_number_unsigned()) return std::nullopt;
+    return it->get<uint64_t>();
+}
+
 }  // namespace
 
 // One window's page connection: everything its page and C++ say to each other.
@@ -632,12 +808,33 @@ struct Window::Impl : std::enable_shared_from_this<Window::Impl> {
     uint64_t generation = 0;  // this page connection's session (unique across windows)
     bool closed = false;
 
-    void Send(json message) {
-        if (!window) return;
-        // Bytes in the message became download placeholders; tell the page to fetch them first.
-        if (!DownloadRegistry().Empty() && ContainsDownload(message)) message["downloads"] = true;
-        window->PostToPage(Dump(message));
+    // The transfer pool (see the notes at the top): its regions, and the current page's handouts.
+    std::map<uint64_t, Transfer> transfers;          // by region id
+    std::unordered_map<uint64_t, Handout> handouts;  // by handout id
+    uint64_t nextTransfer = 1;
+    int trimTimer = 0;          // checks for idle free regions while there are any
+    bool trimPosted = false;    // a TrimTransfers is on its way
+    bool pageTransfers = true;  // false: the page's handouts didn't arrive; it uploads and downloads
+    // Values go through the pool: shared memory works with its web view and its page has it.
+    bool TransfersOn() const {
+        return ready && useShared && pageShared && pageTransfers && window && pageState != PageState::None;
     }
+    Transfer* TakeRegion(size_t size, uint64_t& id);  // a free region that fits, or a new one
+    uint64_t HandOut(uint64_t region, size_t offset, size_t size, bool lease = false);  // shared with the page
+    std::shared_ptr<RegionHold> Hold(uint64_t region, size_t offset, size_t size);  // C++'s
+    void AppLetGo(uint64_t region);  // a RegionHold went (on the UI thread)
+    void PageLetGo(uint64_t handout);
+    bool PlaceValue(json& value, const std::string& token);
+    void PlaceValues(json& value, bool& regions, bool& downloads, int depth = 0);
+    bool TakeRegions(json& value, std::vector<uint64_t>& tokens, int depth = 0);
+    void OnLease(const json& message);
+    void OnDone(const json& message);
+    void TrimTransfers();
+    void ScheduleTrim();
+    void EndTransfers();   // the page went: its handouts with it
+    void DropTransfers();  // the window ends: the pool's memory goes (Bytes on it keep theirs)
+
+    void Send(json message);
     detail::BackendEvents Events();
     void OnReady(bool sharedMemorySupported);
     void OnMessage(const std::string& text);
@@ -1465,6 +1662,7 @@ Window::~Window() {
     impl.dom = nullptr;
     impl.streams.clear();
     impl.sinks.clear();
+    impl.DropTransfers();
     impl.own.reset();
     impl.window = nullptr;
     impl.pageState = Impl::PageState::None;
@@ -1612,6 +1810,23 @@ Sink& Window::sink(const std::string& name, size_t slotSize, int slotCount) {
     return *result;
 }
 
+SharedBytes Window::sharedBytes(size_t size) {
+    UiOnly(*impl_, "Window::sharedBytes");
+    Impl& impl = *impl_;
+    if (size == 0) return SharedBytes();
+    if (impl.ready && impl.useShared && impl.pageShared && impl.window) {
+        uint64_t region = 0;
+        if (Transfer* t = impl.TakeRegion(size, region)) {
+            uint8_t* data = t->region->data;
+            return detail::BytesAccess::MakeShared(impl.Hold(region, 0, size), data, size);
+        }
+    }
+    // Without shared memory (or none to be had): ordinary memory, sent as any Bytes.
+    auto owner = std::make_shared<VectorOwner>(std::vector<uint8_t>(size));
+    uint8_t* data = owner->Data();
+    return detail::BytesAccess::MakeShared(std::move(owner), data, size);
+}
+
 bool Window::sendDom(const std::function<void(DomCommandWriter&)>& write) {
     UiOnly(*impl_, "Window::sendDom");
     if (!impl_->dom) return false;
@@ -1640,6 +1855,22 @@ const std::string& Window::page() const {
 bool Window::sharedMemory() const {
     UiOnly(*impl_, "Window::sharedMemory");
     return impl_->useShared && impl_->pageShared;
+}
+
+TransferPool Window::transferPool() const {
+    UiOnly(*impl_, "Window::transferPool");
+    TransferPool pool;
+    for (const auto& entry : impl_->transfers) {
+        const Transfer& t = entry.second;
+        ++pool.regions;
+        pool.bytes += t.region->size;
+        if (t.Free()) {
+            ++pool.freeRegions;
+            pool.freeBytes += t.region->size;
+        }
+    }
+    pool.pageHolds = impl_->handouts.size();
+    return pool;
 }
 
 void Window::setTitle(std::string_view title) {
@@ -1885,6 +2116,7 @@ App::~App() {
     main.LeaveStreams();
     main.dom = nullptr;
     main.streams.clear();
+    main.DropTransfers();
     main.window = nullptr;
     main.pageState = Window::Impl::PageState::None;
     std::lock_guard<std::mutex> lock(program.backendMutex);
@@ -2250,6 +2482,7 @@ void Window::Impl::StartPage(const std::string& name) {
     page = name;
     pageState = PageState::Connecting;
     pageShared = useShared;  // each page tries shared memory afresh
+    pageTransfers = true;
     json infos = json::array();
     std::vector<Stream::Impl*> sent;
     for (Stream::Impl* stream : PageStreams()) {
@@ -2265,7 +2498,8 @@ void Window::Impl::StartPage(const std::string& name) {
         sinkInfos.push_back(sink->internal()->Info());
     }
     Send({{"t", "welcome"}, {"sharedMemory", useShared}, {"streams", infos}, {"sinks", sinkInfos},
-          {"session", generation}});
+          {"session", generation}, {"transferPool", app->options.sharedTransferPool},
+          {"transferIdle", TransferIdle(app->options).count()}});
     for (Stream::Impl* stream : sent) ShareStream(*stream);
     for (auto& sink : sinks) ShareSink(*sink->internal());
 }
@@ -2279,6 +2513,7 @@ void Window::Impl::EndPage() {
     auto pending = std::move(pendingCalls);
     pendingCalls.clear();
     uploads.clear();  // sent for a call or event that never came
+    EndTransfers();   // its ArrayBuffers went with it
     // Binary data no page fetched; kept while another window's page may still fetch its own.
     if (app->Pages() == 0) DownloadRegistry().Clear();
     for (Stream::Impl* stream : PageStreams()) stream->ResetForNewPage(this);
@@ -2353,7 +2588,8 @@ void Window::Impl::Dispatch(const std::string& text) {
         const bool ok = message.value("ok", false);
         json value = ok ? message.value("value", json()) : json();
         UploadedBytes bytes;  // binary data in the result: valid while done runs
-        if (ok && message.value("uploads", false) && !TakeUploads(value, bytes.tokens)) {
+        if (ok && ((message.value("uploads", false) && !TakeUploads(value, bytes.tokens)) ||
+                   (message.value("regions", false) && !TakeRegions(value, bytes.tokens)))) {
             done(Result{false, nullptr, "binary data for this result didn't arrive"});
             return;
         }
@@ -2363,6 +2599,7 @@ void Window::Impl::Dispatch(const std::string& text) {
         json data = message.value("data", json());
         UploadedBytes bytes;  // valid while the handler runs
         if (message.value("uploads", false) && !TakeUploads(data, bytes.tokens)) return;
+        if (message.value("regions", false) && !TakeRegions(data, bytes.tokens)) return;
         if (!found) return;
         auto handler = *found;
         SenderScope scope(*app, owner);
@@ -2375,6 +2612,9 @@ void Window::Impl::Dispatch(const std::string& text) {
             return;
         }
         sink->Put(message);
+    } else if (type == "unshared" && message.contains("transfers")) {
+        // A handout never arrived: binary values are uploaded and downloaded from now on.
+        pageTransfers = false;
     } else if (type == "unshared" && message.contains("sink")) {
         // A sink created or replaced after connecting whose regions never arrived; the page
         // uploads its slots from now on.
@@ -2391,6 +2631,10 @@ void Window::Impl::Dispatch(const std::string& text) {
         Stream::Impl* stream = FindStream(message.value("stream", ""));
         if (!stream || message.value("id", uint64_t(0)) != stream->id) return;  // replaced since
         stream->Release(this, message.value("slot", -1));
+    } else if (type == "done") {
+        OnDone(message);
+    } else if (type == "lease") {
+        OnLease(message);
     }
 }
 
@@ -2402,7 +2646,8 @@ void Window::Impl::HandleCall(const json& message) {
     Reply reply(state);
     const std::string name = message.value("fn", "");
     json args = message.value("args", json::array());
-    if (message.value("uploads", false) && !TakeUploads(args, state->bytes.tokens)) {
+    if ((message.value("uploads", false) && !TakeUploads(args, state->bytes.tokens)) ||
+        (message.value("regions", false) && !TakeRegions(args, state->bytes.tokens))) {
         reply.reject("binary data for this call didn't arrive");
         return;
     }
@@ -2442,7 +2687,7 @@ bool Window::Impl::TakeUploads(json& value, std::vector<uint64_t>& tokens, int d
         if (value.size() == 1 && placeholder != value.end()) {
             auto upload = uploads.find(placeholder->is_number_unsigned() ? placeholder->get<uint64_t>() : 0);
             if (upload == uploads.end()) return false;
-            const uint64_t token = Registry().Add(std::move(upload->second));
+            const uint64_t token = Registry().Add(Bytes(std::move(upload->second)));
             uploads.erase(upload);
             tokens.push_back(token);
             value = json{{kBytesKey, token}};
@@ -2455,6 +2700,327 @@ bool Window::Impl::TakeUploads(json& value, std::vector<uint64_t>& tokens, int d
         }
     }
     return true;
+}
+
+// ----------------------------------------------------------------------------------------
+// The transfer pool (see the notes at the top)
+
+RegionHold::~RegionHold() {
+    // Without the app (it has ended) the memory goes here, on whatever thread this is.
+    std::shared_ptr<App::Impl> app = program.lock();
+    if (!app) return;
+    if (OnUiThread(*app)) {
+        if (auto w = window.lock()) w->AppLetGo(id);
+        return;  // (the memory, if this was the last of it, after the window heard it)
+    }
+    // Elsewhere: the window hears it on the UI thread, and the memory goes there after it.
+    PostToUi(*app, [window = window, id = id, memory = std::move(memory)]() mutable {
+        if (auto w = window.lock()) w->AppLetGo(id);
+        memory.reset();
+    });
+}
+
+void Window::Impl::Send(json message) {
+    if (!window) return;
+    // Bytes in the message became download placeholders: into the transfer pool where the page
+    // has shared memory (the page waits for the regions), else the page fetches them first.
+    if (!DownloadRegistry().Empty() && ContainsDownload(message)) {
+        bool regions = false;
+        bool downloads = !TransfersOn();
+        if (!downloads) PlaceValues(message, regions, downloads);
+        if (downloads) message["downloads"] = true;
+        if (regions) message["regions"] = true;
+    }
+    window->PostToPage(Dump(message));
+}
+
+// The smallest free region of at least `size` bytes and no more than twice what a new one would
+// be, or a new one (if its memory can't be had, the free ones are closed and it is tried again).
+// Null if there is none. It stays free until the caller holds it or hands it out.
+Transfer* Window::Impl::TakeRegion(size_t size, uint64_t& id) {
+    const size_t wanted = RegionSize(size);
+    if (wanted == 0 || !app->backend) return nullptr;
+    Transfer* best = nullptr;
+    for (auto& [key, t] : transfers) {
+        if (!t.Free() || t.region->size < size) continue;
+        if (t.region->size > wanted && t.region->size - wanted > wanted) continue;  // over twice
+        if (!best || t.region->size < best->region->size) {
+            best = &t;
+            id = key;
+        }
+    }
+    if (best) return best;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::unique_ptr<detail::SharedRegion> made;
+        try {
+            made = app->backend->CreateSharedRegion(wanted);
+        } catch (const std::bad_alloc&) {
+        }
+        if (made) {
+            id = nextTransfer++;
+            Transfer& t = transfers[id];
+            t.region = std::move(made);
+            t.freeSince = std::chrono::steady_clock::now();
+            return &t;
+        }
+        bool closed = false;
+        for (auto it = transfers.begin(); it != transfers.end();) {
+            if (it->second.Free()) {
+                it = transfers.erase(it);
+                closed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (!closed) break;
+    }
+    return nullptr;
+}
+
+// Shares the region with the page once more, as a new handout (a new ArrayBuffer there).
+uint64_t Window::Impl::HandOut(uint64_t region, size_t offset, size_t size, bool lease) {
+    Transfer& t = transfers.at(region);
+    const uint64_t handout = app->nextStreamId++;
+    handouts[handout] = Handout{region, offset, size, lease};
+    ++t.page;
+    if (lease) ++t.leases;
+    window->ShareRegion(*t.region, Dump({{"transfer", handout}}), true);
+    return handout;
+}
+
+std::shared_ptr<RegionHold> Window::Impl::Hold(uint64_t region, size_t offset, size_t size) {
+    Transfer& t = transfers.at(region);
+    auto hold = std::make_shared<RegionHold>(t.region, weak_from_this(), app, region, offset, size);
+    ++t.app;
+    return hold;
+}
+
+// The last Bytes or SharedBytes of one hold went: when it was C++'s last on the region, the page
+// may write the handouts it passed values through again.
+void Window::Impl::AppLetGo(uint64_t region) {
+    auto it = transfers.find(region);
+    if (it == transfers.end()) return;  // closed with the window's pool, or its page's
+    Transfer& t = it->second;
+    if (t.app > 0) --t.app;
+    if (t.app > 0) return;
+    if (!t.passed.empty()) {
+        json ids = t.passed;
+        t.passed.clear();
+        if (pageState != PageState::None) Send({{"t", "done"}, {"transfer", std::move(ids)}});
+    }
+    if (t.Free()) {
+        t.freeSince = std::chrono::steady_clock::now();
+        ScheduleTrim();
+    }
+}
+
+void Window::Impl::PageLetGo(uint64_t handout) {
+    auto it = handouts.find(handout);
+    if (it == handouts.end()) return;  // ended already (fetched, or a page that has gone)
+    const uint64_t region = it->second.region;
+    const bool lease = it->second.lease;
+    handouts.erase(it);
+    auto t = transfers.find(region);
+    if (t == transfers.end()) return;
+    if (t->second.page > 0) --t->second.page;
+    if (lease && t->second.leases > 0) --t->second.leases;
+    if (t->second.Free()) {
+        t->second.freeSince = std::chrono::steady_clock::now();
+        ScheduleTrim();
+    }
+}
+
+// One Bytes (its download placeholder, {"$uniapi.download": token}) into the pool: its own region
+// when it is one of this window's that the page doesn't write into, else copied into a free one.
+// (A value from a lease or a sharedBuffer() sent back is copied: the page writes its next value
+// there once C++ lets go, and the Uint8Array it got back would change with it.) False if it stays
+// a download.
+bool Window::Impl::PlaceValue(json& value, const std::string& token) {
+    std::optional<Bytes> taken = DownloadRegistry().Take(token);
+    if (!taken) return false;  // gone (sent before, or pruned): the page's fetch fails, as before
+    const Bytes bytes = std::move(*taken);  // kept until it is handed out: it may hold the region
+    if (bytes.empty()) {
+        value = json{{kRegionKey, {{"id", 0}, {"offset", 0}, {"size", 0}}}};
+        return true;
+    }
+    uint64_t region = 0;
+    size_t offset = 0;
+    const detail::BytesOwner* owner = detail::BytesAccess::Owner(bytes);
+    if (owner && owner->region()) {
+        const auto* hold = static_cast<const RegionHold*>(owner);
+        auto found = transfers.find(hold->id);
+        if (hold->window.lock().get() == this && found != transfers.end() && found->second.region == hold->memory &&
+            found->second.leases == 0) {
+            region = hold->id;
+            offset = size_t(bytes.data() - hold->memory->data);
+        }
+    }
+    if (region == 0) {
+        Transfer* t = TakeRegion(bytes.size(), region);
+        if (!t) {
+            value = json{{kDownloadKey, DownloadRegistry().Add(bytes)}};
+            return false;
+        }
+        std::memcpy(t->region->data, bytes.data(), bytes.size());  // the one copy
+    }
+    const uint64_t handout = HandOut(region, offset, bytes.size());
+    value = json{{kRegionKey, {{"id", handout}, {"offset", offset}, {"size", bytes.size()}}}};
+    return true;
+}
+
+void Window::Impl::PlaceValues(json& value, bool& regions, bool& downloads, int depth) {
+    if (depth > 64) return;
+    if (value.is_object() && value.size() == 1) {
+        auto placeholder = value.find(kDownloadKey);
+        if (placeholder != value.end() && placeholder->is_string()) {
+            const std::string token = placeholder->get<std::string>();
+            (PlaceValue(value, token) ? regions : downloads) = true;
+            return;
+        }
+    }
+    if (value.is_object() || value.is_array()) {
+        for (json& item : value) PlaceValues(item, regions, downloads, depth + 1);
+    }
+}
+
+// Swaps the page's region placeholders in `value` for registry tokens, each a Bytes on the region
+// itself. False if one doesn't name a handout the page holds, or doesn't fit in it.
+bool Window::Impl::TakeRegions(json& value, std::vector<uint64_t>& tokens, int depth) {
+    if (depth > 64) return true;
+    if (value.is_object() && value.size() == 1) {
+        auto placeholder = value.find(kRegionKey);
+        if (placeholder != value.end()) {
+            const auto handout = Unsigned(*placeholder, "id");
+            const auto offset = Unsigned(*placeholder, "offset");
+            const auto size = Unsigned(*placeholder, "size");
+            if (!handout || !offset || !size) return false;
+            Bytes bytes;
+            if (*handout != 0 || *size != 0) {
+                auto given = handouts.find(*handout);
+                if (given == handouts.end()) return false;
+                auto t = transfers.find(given->second.region);
+                if (t == transfers.end()) return false;
+                const size_t capacity = t->second.region->size;
+                if (*offset > capacity || *size > capacity - *offset) return false;
+                std::shared_ptr<RegionHold> hold = Hold(t->first, size_t(*offset), size_t(*size));
+                const uint8_t* data = t->second.region->data + *offset;
+                t->second.passed.push_back(*handout);
+                bytes = detail::BytesAccess::Make(std::move(hold), data, size_t(*size));
+            }
+            const uint64_t token = Registry().Add(std::move(bytes));
+            tokens.push_back(token);
+            value = json{{kBytesKey, token}};
+            return true;
+        }
+    }
+    if (value.is_object() || value.is_array()) {
+        for (json& item : value) {
+            if (!TakeRegions(item, tokens, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+// lease {n, size}: a region for the page to write values into, kept by it until it lets go.
+void Window::Impl::OnLease(const json& message) {
+    const auto number = Unsigned(message, "n");
+    const auto size = Unsigned(message, "size");
+    if (!number) return;
+    uint64_t region = 0;
+    Transfer* t = TransfersOn() && size && *size > 0 ? TakeRegion(size_t(*size), region) : nullptr;
+    if (!t) {
+        Send({{"t", "lease"}, {"n", *number}, {"failed", true}});
+        return;
+    }
+    const size_t capacity = t->region->size;
+    const uint64_t handout = HandOut(region, 0, capacity, true);
+    Send({{"t", "lease"}, {"n", *number}, {"id", handout}, {"size", capacity}});
+}
+
+// done {transfer: [h]}: the page let go of these handouts.
+void Window::Impl::OnDone(const json& message) {
+    auto ids = message.find("transfer");
+    if (ids == message.end() || !ids->is_array()) return;
+    for (const json& id : *ids) {
+        if (id.is_number_unsigned()) PageLetGo(id.get<uint64_t>());
+    }
+}
+
+// Closes the free regions unused for sharedTransferIdle, then the longest unused while the free ones
+// together pass sharedTransferPool (the one freed last is the likeliest to be wanted again: the
+// next value of a series). A timer comes back while free ones are left.
+void Window::Impl::TrimTransfers() {
+    const auto now = std::chrono::steady_clock::now();
+    const auto idle = TransferIdle(app->options);
+    size_t freeBytes = 0;
+    for (auto it = transfers.begin(); it != transfers.end();) {
+        if (it->second.Free() && now - it->second.freeSince >= idle) {
+            it = transfers.erase(it);
+            continue;
+        }
+        if (it->second.Free()) freeBytes += it->second.region->size;
+        ++it;
+    }
+    while (freeBytes > app->options.sharedTransferPool) {
+        auto oldest = transfers.end();
+        for (auto it = transfers.begin(); it != transfers.end(); ++it) {
+            if (!it->second.Free()) continue;
+            if (oldest == transfers.end() || it->second.freeSince < oldest->second.freeSince) oldest = it;
+        }
+        if (oldest == transfers.end()) break;
+        freeBytes -= oldest->second.region->size;
+        transfers.erase(oldest);
+    }
+    if (!app->backend) return;
+    if (freeBytes > 0 && !trimTimer) {
+        const auto check = std::clamp(idle / 5, std::chrono::milliseconds(10), kTransferCheck);
+        trimTimer = app->backend->AddTimer(check, [weak = weak_from_this()] {
+            RunGuarded("closing unused shared memory", [&] {
+                if (auto w = weak.lock()) w->TrimTransfers();
+            });
+        });
+    } else if (freeBytes == 0 && trimTimer) {
+        app->backend->RemoveTimer(trimTimer);
+        trimTimer = 0;
+    }
+}
+
+// A region became free: trimmed soon, outside whatever freed it.
+void Window::Impl::ScheduleTrim() {
+    if (trimPosted || !app->backend) return;
+    trimPosted = true;
+    app->backend->Post([weak = weak_from_this()] {
+        RunGuarded("closing unused shared memory", [&] {
+            if (auto w = weak.lock()) {
+                w->trimPosted = false;
+                w->TrimTransfers();
+            }
+        });
+    });
+}
+
+void Window::Impl::EndTransfers() {
+    handouts.clear();
+    const auto now = std::chrono::steady_clock::now();
+    bool freed = false;
+    for (auto& [id, t] : transfers) {
+        t.passed.clear();  // (to a page that has gone)
+        t.leases = 0;
+        if (t.page == 0) continue;
+        t.page = 0;
+        if (t.Free()) {
+            t.freeSince = now;
+            freed = true;
+        }
+    }
+    if (freed) ScheduleTrim();
+}
+
+void Window::Impl::DropTransfers() {
+    handouts.clear();
+    transfers.clear();
+    if (trimTimer && app->backend) app->backend->RemoveTimer(trimTimer);
+    trimTimer = 0;
 }
 
 void Window::Impl::OnRequest(detail::Request& request, detail::Response& response) {
@@ -2480,13 +3046,32 @@ void Window::Impl::OnRequest(detail::Request& request, detail::Response& respons
     if (request.method != "GET" && request.method != "HEAD") return;
 
     if (clean.rfind(kDownloadPrefix, 0) == 0) {  // /uniapi/download/<token>: once
-        auto data = DownloadRegistry().Take(clean.substr(kDownloadPrefix.size()));
+        std::optional<Bytes> data = DownloadRegistry().Take(clean.substr(kDownloadPrefix.size()));
         if (!data) return;
         response.status = 200;
         response.mimeType = "application/octet-stream";
         response.data = data->data();
         response.size = data->size();
-        response.keepAlive = std::move(data);
+        response.keepAlive = detail::BytesAccess::KeepAlive(*data);
+        return;
+    }
+
+    if (clean.rfind(kTransferPrefix, 0) == 0) {  // /uniapi/transfer/<h>: a region that didn't arrive
+        uint64_t number = 0;
+        if (!ParseNumber(clean.substr(kTransferPrefix.size()), number)) return;
+        auto given = handouts.find(number);
+        if (given == handouts.end()) return;
+        auto t = transfers.find(given->second.region);
+        if (t == transfers.end()) return;
+        // A copy, which the platform may read on another thread; the handout ends with it.
+        const uint8_t* data = t->second.region->data + given->second.offset;
+        auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + given->second.size);
+        PageLetGo(number);
+        response.status = 200;
+        response.mimeType = "application/octet-stream";
+        response.data = bytes->data();
+        response.size = bytes->size();
+        response.keepAlive = std::move(bytes);
         return;
     }
 
