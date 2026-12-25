@@ -147,8 +147,10 @@ struct AppOptions {
     // first page has loaded. A page that builds itself after loading (asks C++ first, resizes
     // the window) sets this and shows the window when it is ready: app.show() in the page, or
     // App::show(); after 5 seconds it appears anyway (on Linux, 5 seconds after its page has
-    // loaded, so WebKit's slow first start doesn't count). On Linux the window itself shows
-    // early with its page hidden, except GTK 3 on X11 with a compositor (wholly transparent).
+    // loaded, so WebKit's slow first start doesn't count). A size set before then is the one it
+    // appears with, and what the page changed before app.show() is drawn first. On Linux with
+    // GTK 3 on Wayland, and a GTK 4 window opened maximised, in full screen or with an underlay,
+    // the window itself shows early with its page hidden.
     bool showWhenReady = false;
     // Use zero-copy shared memory for streams, sinks and binary values (Bytes) where the
     // platform supports it (Windows, Linux). When false, or when it isn't supported, streams fall

@@ -205,12 +205,21 @@ void ReadAll(IStream* stream, std::vector<uint8_t>& out) {
 
 // A dark window's own background (at its edges while it resizes): Windows' dark title bar grey.
 constexpr COLORREF kDarkBackground = RGB(32, 32, 32);
-// The window is cloaked until its first page has loaded, then shown after kRevealAfterLoad (the
-// page's first frame reaching the screen), or after kRevealTimeout whatever happens.
+// The window is cloaked until its first page has loaded and drawn a frame (kRevealAfterDraw after
+// that frame, for it to reach the screen), or after kRevealTimeout whatever happens.
 constexpr UINT_PTR kRevealTimer = 0x75A1;
-constexpr UINT kRevealAfterLoad = 50;   // ms
+constexpr UINT kRevealAfterDraw = 20;   // ms
+constexpr UINT kRevealUnasked = 50;     // ms, when the page can't be asked for its frame
 constexpr UINT kRevealTimeout = 3000;   // ms
 constexpr UINT kRevealTimeoutReady = 5000;  // ms, when the page shows it (showWhenReady)
+// Runtime.evaluate's parameters (DevTools protocol, which waits for a promise; ExecuteScript
+// doesn't): done once the page's load event has come and the frame after it has been drawn (two
+// animation frames), as on Linux (AfterPageDrawn there).
+constexpr wchar_t kAfterDrawn[] =
+    L"{\"awaitPromise\":true,\"expression\":\"new Promise(r => {"
+    L" const frames = () => requestAnimationFrame(() => requestAnimationFrame(() => r(true)));"
+    L" if (document.readyState === 'complete') frames(); else addEventListener('load', frames, { once: true });"
+    L" })\"}";
 
 // Makes the page take dropped files (a dragover that accepts them, so the browser doesn't open the
 // file instead) and hands them to the app as File objects, which WebView2 gives the app with
@@ -419,8 +428,9 @@ public:
 
     TitleBar GetTitleBar() const override { return setup_.titleBar; }
 
+    // The page says it is ready: what it changed just before is drawn first.
     void Show() override {
-        if (window_) Reveal();
+        if (window_ && !revealed_ && !waiting_) WaitUntilDrawn();
     }
 
     // Shows the window again (in front, restored if minimised) or hides it; the page runs
@@ -439,13 +449,13 @@ public:
         if (!everShown_) {
             everShown_ = true;
             // Its page may have been revealed while the window was hidden (the timeout), without
-            // a frame drawn: cloaked again until it has had a moment to paint. Otherwise the
-            // reveal still pending shows it.
+            // a frame drawn: cloaked again until it has drawn one. Otherwise the reveal still
+            // pending shows it.
             if (revealed_) {
                 revealed_ = false;
                 const BOOL cloak = TRUE;
                 DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak));
-                SetTimer(window, kRevealTimer, kRevealAfterLoad, nullptr);
+                WaitUntilDrawn();
             }
         }
         if (modalOwner) EnableWindow(owner_, FALSE);
@@ -731,11 +741,31 @@ private:
         place_.hasNormal = true;
     }
 
-    // Uncloaks the window (see Create): once, after its first page has loaded (or the page said
-    // so: showWhenReady), or the timeout.
+    // Uncloaks the window once its page, as it is now, has drawn a frame (Reveal, by the timer),
+    // or after kRevealTimeout. Minimised, a page draws nothing: no frame to wait for.
+    void WaitUntilDrawn() {
+        waiting_ = true;
+        SetTimer(window_, kRevealTimer, kRevealTimeout, nullptr);
+        HRESULT asked = E_FAIL;
+        if (webview_ && !IsIconic(window_)) {
+            std::shared_ptr<bool> alive = alive_;
+            asked = webview_->CallDevToolsProtocolMethod(
+                L"Runtime.evaluate", kAfterDrawn,
+                Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+                    [this, alive](HRESULT, LPCWSTR) -> HRESULT {  // failed (it navigated on): counts as drawn
+                        if (*alive && window_ && !revealed_) SetTimer(window_, kRevealTimer, kRevealAfterDraw, nullptr);
+                        return S_OK;
+                    }).Get());
+        }
+        if (FAILED(asked)) SetTimer(window_, kRevealTimer, kRevealUnasked, nullptr);
+    }
+
+    // Uncloaks the window (see Create): once, after its page has drawn (WaitUntilDrawn), or the
+    // timeout.
     void Reveal() {
         if (!window_) return;
         KillTimer(window_, kRevealTimer);
+        waiting_ = false;
         if (revealed_) return;
         revealed_ = true;
         const BOOL cloak = FALSE;
@@ -811,6 +841,7 @@ private:
     ComPtr<ICoreWebView2Controller> controller_;
     bool dark_ = false;      // the title bar is dark: so is the window's own background
     bool revealed_ = false;  // uncloaked (Reveal)
+    bool waiting_ = false;   // to be uncloaked, waiting for the page's frame (WaitUntilDrawn)
     ComPtr<ICoreWebView2> webview_;
     ComPtr<ICoreWebView2_17> webview17_;
     // The underlay (SetUnderlay): the program's swapchain, and the DirectComposition objects
@@ -1673,9 +1704,9 @@ HRESULT WebWindow::OnControllerCreated(HRESULT result, ICoreWebView2Controller* 
     webview_->add_NavigationCompleted(
         Callback<ICoreWebView2NavigationCompletedEventHandler>(
             [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
-                // A moment for the page's first frame to reach the screen, then show it;
-                // unless the page shows it itself (showWhenReady: app.show()).
-                if (!revealed_ && window_ && !setup_.showWhenReady) SetTimer(window_, kRevealTimer, kRevealAfterLoad, nullptr);
+                // Shown once the page has drawn its first frame; unless the page shows it
+                // itself (showWhenReady: app.show()).
+                if (!revealed_ && window_ && !setup_.showWhenReady) WaitUntilDrawn();
                 return S_OK;
             }).Get(),
         &loaded);

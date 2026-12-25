@@ -504,7 +504,10 @@ public:
     }
     TitleBar GetTitleBar() const override { return setup_.titleBar; }
 
-    void Show() override { Reveal(); }
+    // The page says it is ready: what it changed just before is drawn first.
+    void Show() override {
+        if (window_ && invisible_ && !waiting_) RevealWhenDrawn();
+    }
 
     // Brings the window on screen in front (restored if minimised) or orders it out. The page
     // runs either way. A modal window holds the main window only while it is shown. Before the
@@ -760,11 +763,12 @@ private:
         }
     }
 
-    // Hides the page until it has drawn again, as when the window opened: for a window started
-    // hidden whose page was revealed while it was off screen (by the timeout, or app.show())
-    // but hasn't been drawn there.
+    // Hides the page until it has drawn again, as when the window opened: for a page that says
+    // it is ready (app.show()), and a window started hidden whose page was revealed while it was
+    // off screen (by the timeout) but hasn't been drawn there.
     void RevealWhenDrawn() {
         invisible_ = true;
+        waiting_ = true;
         window_.alphaValue = 0.0;
         StartRevealTimer(kRevealTimeoutMs);
         std::weak_ptr<int> alive = alive_;
@@ -820,6 +824,7 @@ private:
     // Shows the page: once, after its first page has drawn (or the page said so), or the timeout.
     void Reveal() {
         ++revealGeneration_;  // cancels a reveal timer
+        waiting_ = false;
         if (!invisible_ || !window_) return;
         invisible_ = false;
         window_.alphaValue = 1.0;
@@ -856,6 +861,7 @@ private:
     bool hasNormalFrame_ = false;
     CFAbsoluteTime zoomingUntil_ = 0;  // an animated zoom: its frames aren't normal ones
     int revealGeneration_ = 0;
+    bool waiting_ = false;  // to be shown, waiting for its page's frame (RevealWhenDrawn)
     bool transitioning_ = false;
     std::optional<bool> wantFullscreen_;  // asked for and not reached yet
     std::shared_ptr<int> alive_ = std::make_shared<int>(0);  // async callbacks check it

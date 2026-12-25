@@ -986,9 +986,13 @@ resized) sets `AppOptions::showWhenReady` and calls `app.show()` once it is draw
 `App::show()`, C: `show_when_ready`, `uniapi_show`); after 5 seconds the window appears anyway
 (3 seconds without `showWhenReady`; on Linux both count from the page's load, so WebKit's slow
 first start after a reboot doesn't use them up).
-On Windows the window is cloaked meanwhile. On Linux the window opens with its page hidden (the
-window's plain background shows), or, for GTK 3 on X11 with a compositor such as KWin, wholly
-transparent; the page appears once it has drawn a frame after loading. On macOS the window is
+Either way the page draws one more frame first, so what it changed just before is in the
+window's first picture (about 50 ms).
+On Windows the window is cloaked meanwhile. On Linux with GTK 4 it isn't on screen until its
+page has drawn a frame after loading (or after `app.show()`), at the size it has by then; a
+window opened maximised, in full screen or with an underlay opens with its page hidden instead
+(the window's plain background shows). With GTK 3 it is wholly transparent on X11 with a
+compositor such as KWin, else open with its page hidden. On macOS the window is
 on screen but fully transparent until then.
 
 ### Large data: streams

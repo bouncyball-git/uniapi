@@ -549,8 +549,10 @@ constexpr guint kRevealStartTimeoutMs = 15000;
 // while the page loads and runs as if shown.
 // - GTK 3 on X11 with a compositing manager: the whole window at opacity 0, which the window
 //   manager applies, frame and all; the window still draws as usual.
-// - Elsewhere (GTK 4; GTK 3 on Wayland, or on X11 without a compositor): the window opens as
-//   usual, with the web view nearly transparent, so the window's plain background shows. Not
+// - GTK 4: the window isn't on screen until then (GtkOffstage), except where it can't be
+//   (OpenUnseen): then as below.
+// - Elsewhere (GTK 3 on Wayland, or on X11 without a compositor): the window opens as usual,
+//   with the web view nearly transparent, so the window's plain background shows. Not
 //   the whole window at 0: GTK 4 doesn't draw a widget whose opacity rounds to 0 in 8 bits,
 //   and WebKit, waiting for its last frame to be taken, then renders nothing new. The page got
 //   no animation frames, and when the window appeared it showed WebKit's last frame, from
@@ -881,6 +883,9 @@ public:
         ApplyState();
     }
 
+    // Minimised or maximised asked for before the window was shown.
+    bool OpensInState() const { return statePending_ && state_ != WindowState::Normal; }
+
     // A state asked for before the window was shown, for a window shown now (made, not hidden).
     void ApplyPending() {
         if (!window_ || (hidden && *hidden) || !statePending_) return;
@@ -1111,6 +1116,115 @@ private:
     bool hasNormal_ = false, hasPrevious_ = false;
 };
 
+#ifdef UNIAPI_GTK4
+// --- Off stage ---
+// A window whose page isn't drawn yet, kept off the screen while the page runs as if shown, so
+// that the window appears with its page in its first frame. GTK 4 can't show a window
+// invisibly (see HidePage), and in a window not shown a page has no size, counts as hidden and
+// gets no animation frames. So GTK's part is done here until the window is shown: the view
+// gets the window's size, is mapped by itself (WebKit then takes the page as visible), and has
+// its frames taken: WebKit draws the next one only once the last was used.
+class GtkOffstage {
+public:
+    ~GtkOffstage() { Leave(true); }
+
+    bool Active() const { return view_ != nullptr; }
+
+    // The window, its view in it, not shown.
+    void Enter(GtkWindow* window, WebKitWebView* view) {
+        Leave(true);
+        window_ = window;
+        view_ = GTK_WIDGET(view);
+        gtk_widget_realize(GTK_WIDGET(window_));
+        Fit();
+        resized_ = false;
+        gtk_widget_map(view_);
+        frames_ = g_timeout_add(kFrameMs, +[](gpointer self) -> gboolean {
+            static_cast<GtkOffstage*>(self)->TakeFrame();
+            return G_SOURCE_CONTINUE;
+        }, this);
+        if (gtk_window_get_modal(window_)) HoldInput(gtk_window_get_transient_for(window_));
+    }
+
+    // unmap: the window isn't shown next (hidden, closed). Shown next, the view stays mapped:
+    // the page goes on, and its last frame is the window's first.
+    void Leave(bool unmap) {
+        if (!view_) return;
+        g_source_remove(frames_);
+        frames_ = 0;
+        if (holder_) {
+            gtk_widget_remove_controller(GTK_WIDGET(held_), holder_);
+            holder_ = nullptr;
+        }
+        if (held_) g_object_remove_weak_pointer(G_OBJECT(held_), reinterpret_cast<gpointer*>(&held_));
+        held_ = nullptr;
+        if (unmap && gtk_widget_get_mapped(view_)) gtk_widget_unmap(view_);
+        window_ = nullptr;
+        view_ = nullptr;
+    }
+
+    // Whether the size changed since it was last asked: the page is then to draw once more, so
+    // that the window doesn't appear with a picture of another size.
+    bool TakeResized() {
+        Fit();
+        const bool resized = resized_;
+        resized_ = false;
+        return resized;
+    }
+
+private:
+    static constexpr guint kFrameMs = 16;
+
+    // The view at the size the window will have (setSize meanwhile), at least its minimum.
+    void Fit() {
+        int width = 0, height = 0, minWidth = 0, minHeight = 0;
+        gtk_window_get_default_size(window_, &width, &height);
+        gtk_widget_measure(view_, GTK_ORIENTATION_HORIZONTAL, -1, &minWidth, nullptr, nullptr, nullptr);
+        width = std::max({width, minWidth, 1});
+        gtk_widget_measure(view_, GTK_ORIENTATION_VERTICAL, width, &minHeight, nullptr, nullptr, nullptr);
+        const GtkAllocation area{0, 0, width, std::max({height, minHeight, 1})};
+        if (area.width != gtk_widget_get_width(view_) || area.height != gtk_widget_get_height(view_)) resized_ = true;
+        gtk_widget_size_allocate(view_, &area, -1);  // nothing to do when it has it
+    }
+
+    void TakeFrame() {
+        Fit();
+        GtkSnapshot* snapshot = gtk_snapshot_new();
+        GTK_WIDGET_GET_CLASS(view_)->snapshot(view_, snapshot);
+        if (GskRenderNode* node = gtk_snapshot_free_to_node(snapshot)) gsk_render_node_unref(node);
+    }
+
+    // A modal window holds the main one from when it opens, as on Windows, not from when it
+    // appears: a second click on what opened it would open another.
+    void HoldInput(GtkWindow* main) {
+        if (!main) return;
+        held_ = main;
+        g_object_add_weak_pointer(G_OBJECT(held_), reinterpret_cast<gpointer*>(&held_));
+        holder_ = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(holder_, GTK_PHASE_CAPTURE);
+        g_signal_connect(holder_, "event", G_CALLBACK(+[](GtkEventControllerLegacy*, GdkEvent* event, gpointer) -> gboolean {
+                             switch (gdk_event_get_event_type(event)) {
+                             case GDK_BUTTON_PRESS:
+                             case GDK_KEY_PRESS:
+                             case GDK_TOUCH_BEGIN:
+                             case GDK_SCROLL:
+                                 return TRUE;
+                             default:
+                                 return FALSE;
+                             }
+                         }), nullptr);
+        gtk_widget_add_controller(GTK_WIDGET(held_), holder_);
+    }
+
+    GtkWindow* window_ = nullptr;
+    GtkWidget* view_ = nullptr;
+    guint frames_ = 0;
+    bool resized_ = false;
+    GtkWindow* held_ = nullptr;             // the main window, held for a modal one
+    GtkEventController* holder_ = nullptr;  // what holds it
+};
+#endif
+
 // --- The underlay ---
 // The program's own widget under the page (Window::setUnderlay): a GtkGLArea, say. The first time
 // one is set, the web view moves into a GtkOverlay, the program's widget the overlay's child and
@@ -1130,6 +1244,8 @@ public:
         report_ = std::move(report);
         if (widget_) Build();
     }
+
+    bool HasWidget() const { return widget_ != nullptr; }
 
     // A GtkWidget* (any other object is refused), or nullptr to take it away.
     bool Set(void* native) {
@@ -1719,7 +1835,9 @@ public:
 
         // Never an empty or white window, or a page half built: the page stays hidden until it
         // is drawn (Reveal), as Windows cloaks the window. See HidePage.
+#ifndef UNIAPI_GTK4
         HidePage(window, view);
+#endif
         invisible_ = true;
         StartRevealTimer(kRevealStartTimeoutMs);  // until its page has loaded (PageLoaded)
         // Started hidden (or hidden before run()): made, its page loading, but shown only by
@@ -1727,13 +1845,10 @@ public:
         everShown_ = !hidden_;
 #ifdef UNIAPI_GTK4
         gtk_window_set_child(window_, view);
-        // present() asks for focus; just showing it leaves focus with the app you're in.
         if (hidden_) {
             g_debug("the main window opens hidden");
-        } else if (options_.activate) {
-            gtk_window_present(window_);
         } else {
-            gtk_widget_set_visible(window, TRUE);
+            OpenUnseen(options_.fullscreen);
         }
 #else
         gtk_container_add(GTK_CONTAINER(window), view);
@@ -1854,6 +1969,9 @@ public:
             options_.fullscreen = on;  // applied when the window opens
             return;
         }
+#ifdef UNIAPI_GTK4
+        if (on && offstage_.Active()) OpenPlain();
+#endif
         if (on) {
             ApplyHints(true);  // the aspect gone before the full-screen size comes
             gtk_window_fullscreen(window_);
@@ -1879,14 +1997,31 @@ public:
         hidden_ = !visible;
         if (!window_) return;  // before Run(): how it opens
         if (!visible) {
+#ifdef UNIAPI_GTK4
+            if (offstage_.Active()) {  // not seen yet: the next show is its first
+                offstage_.Leave(true);
+                everShown_ = false;
+            }
+#endif
             placement_.Hide();
             return;
         }
         if (!everShown_) {
             everShown_ = true;
+#ifdef UNIAPI_GTK4
+            const bool drawn = !invisible_;
+            invisible_ = true;
+            OpenUnseen(fullscreen_);
+            if (drawn) WaitUntilDrawn();
+            return;
+#else
             // A page still hidden waits for its frame (or app.show()) as usual.
             if (!invisible_) HideUntilDrawn();
+#endif
         }
+#ifdef UNIAPI_GTK4
+        if (offstage_.Active()) return;  // appears once its page is drawn
+#endif
         placement_.Show(options_.activate);
     }
 
@@ -1896,10 +2031,20 @@ public:
     bool SetPosition(int x, int y) override { return placement_.SetPosition(x, y); }
     void Center() override { placement_.Center(); }
     WindowState State() const override { return placement_.State(); }
-    void SetState(WindowState state) override { placement_.SetState(state); }
+    void SetState(WindowState state) override {
+#ifdef UNIAPI_GTK4
+        if (state != WindowState::Normal && offstage_.Active()) OpenPlain();
+#endif
+        placement_.SetState(state);
+    }
     Bounds NormalBounds() const override { return placement_.NormalBounds(options_.width, options_.height); }
     bool SetAlwaysOnTop(bool on) override { return placement_.SetAlwaysOnTop(on); }
-    bool SetUnderlay(void* native) override { return underlay_.Set(native); }
+    bool SetUnderlay(void* native) override {
+#ifdef UNIAPI_GTK4
+        if (native && offstage_.Active()) OpenPlain();
+#endif
+        return underlay_.Set(native);
+    }
     bool IsAlwaysOnTop() const override { return placement_.IsAlwaysOnTop(); }
     std::vector<Screen> Screens() const override { return placement_.Screens(); }
     std::vector<Rect> ScreenAreas() const override { return GtkPlacement::ScreenAreas(); }
@@ -1925,12 +2070,39 @@ public:
         return !events_.onCloseRequested || events_.onCloseRequested(CloseReason::Window);
     }
 
+#ifdef UNIAPI_GTK4
+    // Opens the window, its page not drawn yet: off the screen until it is (GtkOffstage). Not
+    // where its size is only known on screen (full screen, maximised), nor with the program's
+    // widget under the page: then on screen with its page hidden.
+    void OpenUnseen(bool fullscreen) {
+        if (fullscreen || placement_.OpensInState() || underlay_.HasWidget()) {
+            OpenPlain();
+        } else {
+            drawn_ = waiting_ = false;
+            offstage_.Enter(window_, webview_);
+        }
+    }
+
+    // On screen with its page hidden (HidePage).
+    void OpenPlain() {
+        offstage_.Leave(false);
+        HidePage(GTK_WIDGET(window_), GTK_WIDGET(webview_));
+        placement_.Show(options_.activate);
+    }
+#endif
+
     // Hides the page until it has drawn again, as when the window opened: for a window started
     // hidden whose page was revealed while it was off screen (by the timeout, or app.show())
     // but hasn't been drawn there.
     void HideUntilDrawn() {
         HidePage(GTK_WIDGET(window_), GTK_WIDGET(webview_));
         invisible_ = true;
+        WaitUntilDrawn();
+    }
+
+    void WaitUntilDrawn() {
+        drawn_ = false;
+        waiting_ = true;
         StartRevealTimer(kRevealTimeoutMs);
         AfterPageDrawn(webview_, cancellable_, this);
     }
@@ -1944,6 +2116,8 @@ public:
     }
 
     void PageDrawn() {
+        waiting_ = false;
+        drawn_ = true;
         if (invisible_) StartRevealTimer(kRevealAfterDrawMs);
     }
 
@@ -1952,6 +2126,8 @@ public:
         revealTimer_ = g_timeout_add(ms, +[](gpointer self) -> gboolean {
             auto* backend = static_cast<LinuxBackend*>(self);
             backend->revealTimer_ = 0;
+            backend->waiting_ = false;
+            backend->drawn_ = true;  // after its frame, or it took too long
             backend->Reveal();
             return G_SOURCE_REMOVE;
         }, this);
@@ -1960,12 +2136,29 @@ public:
     // Shows the page: once, after its first page has drawn (or the page said so), or the
     // timeout.
     void Reveal() {
+        if (!invisible_) return;
+        // The page as it is now, in its size: drawn first, then shown (PageDrawn).
+        bool resized = false;
+#ifdef UNIAPI_GTK4
+        if (offstage_.Active()) resized = offstage_.TakeResized();
+#endif
+        if (resized) drawn_ = false;
+        if (!drawn_) {
+            if (!waiting_ || resized) WaitUntilDrawn();
+            return;
+        }
         if (revealTimer_) {
             g_source_remove(revealTimer_);
             revealTimer_ = 0;
         }
-        if (!invisible_) return;
         invisible_ = false;
+#ifdef UNIAPI_GTK4
+        if (offstage_.Active()) {  // the window appears, its page drawn
+            offstage_.Leave(false);
+            placement_.Show(options_.activate);
+            return;
+        }
+#endif
         ShowPage(window_, webview_);
     }
 
@@ -2581,6 +2774,9 @@ private:
     void OnDestroyed() {
         CloseWindows();  // every further window closes with the main one (their onClosed first)
         if (events_.onClosed) events_.onClosed();  // its placement read while the window is there
+#ifdef UNIAPI_GTK4
+        offstage_.Leave(true);
+#endif
         placement_.Detach();
         underlay_.Detach();
         webview_ = nullptr;
@@ -2622,6 +2818,11 @@ private:
     bool everShown_ = false;              // it has been shown (started hidden: once shown)
     bool closeAsked_ = false;             // Quit: closing without asking (AskClose)
     GtkPlacement placement_;
+#ifdef UNIAPI_GTK4
+    GtkOffstage offstage_;  // not on screen until its page is drawn
+#endif
+    bool drawn_ = false;    // the page has drawn since it was to be shown, or timed out
+    bool waiting_ = false;  // to be shown, waiting for that
     GtkUnderlay underlay_;  // Window::setUnderlay
     std::string extensionDir_;  // the web process extension's, for shared memory (empty: off)
     bool gtkReady_ = false;     // GTK started (StartGtk, in the constructor)
@@ -2666,6 +2867,9 @@ public:
         // A handshake reply still on its way must not reach this object.
         g_cancellable_cancel(cancellable_);
         g_object_unref(cancellable_);
+#ifdef UNIAPI_GTK4
+        offstage_.Leave(true);
+#endif
         placement_.Detach();
         underlay_.Detach();
         if (window_) {
@@ -2776,7 +2980,9 @@ public:
         ConnectDesktop(webview_, this);
 
         // As the main window: its page hidden until drawn; started hidden, shown by SetVisible.
+#ifndef UNIAPI_GTK4
         HidePage(window, view);
+#endif
         invisible_ = true;
         StartRevealTimer(kRevealStartTimeoutMs);  // until its page has loaded (PageLoaded)
         everShown_ = !hidden_;
@@ -2784,10 +2990,8 @@ public:
         gtk_window_set_child(window_, view);
         if (hidden_) {
             g_debug("window \"%s\" opens hidden", options_.title.c_str());
-        } else if (options_.activate) {
-            gtk_window_present(window_);
         } else {
-            gtk_widget_set_visible(window, TRUE);
+            OpenUnseen(fullscreen_);
         }
 #else
         gtk_container_add(GTK_CONTAINER(window), view);
@@ -2859,6 +3063,9 @@ public:
     void SetFullscreen(bool on) override {
         fullscreen_ = on;
         if (!window_) return;  // applied when it opens
+#ifdef UNIAPI_GTK4
+        if (on && offstage_.Active()) OpenPlain();
+#endif
         if (on) {
             ApplyHints(true);  // the aspect gone before the full-screen size comes
             gtk_window_fullscreen(window_);
@@ -2881,13 +3088,30 @@ public:
         hidden_ = !visible;
         if (!window_ || closing_) return;  // before it is made: how it opens
         if (!visible) {
+#ifdef UNIAPI_GTK4
+            if (offstage_.Active()) {
+                offstage_.Leave(true);
+                everShown_ = false;
+            }
+#endif
             placement_.Hide();
             return;
         }
         if (!everShown_) {
             everShown_ = true;
+#ifdef UNIAPI_GTK4
+            const bool drawn = !invisible_;
+            invisible_ = true;
+            OpenUnseen(fullscreen_);
+            if (drawn) WaitUntilDrawn();
+            return;
+#else
             if (!invisible_) HideUntilDrawn();
+#endif
         }
+#ifdef UNIAPI_GTK4
+        if (offstage_.Active()) return;
+#endif
         placement_.Show(options_.activate);
     }
 
@@ -2897,10 +3121,20 @@ public:
     bool SetPosition(int x, int y) override { return placement_.SetPosition(x, y); }
     void Center() override { placement_.Center(); }
     WindowState State() const override { return placement_.State(); }
-    void SetState(WindowState state) override { placement_.SetState(state); }
+    void SetState(WindowState state) override {
+#ifdef UNIAPI_GTK4
+        if (state != WindowState::Normal && offstage_.Active()) OpenPlain();
+#endif
+        placement_.SetState(state);
+    }
     Bounds NormalBounds() const override { return placement_.NormalBounds(options_.width, options_.height); }
     bool SetAlwaysOnTop(bool on) override { return placement_.SetAlwaysOnTop(on); }
-    bool SetUnderlay(void* native) override { return underlay_.Set(native); }
+    bool SetUnderlay(void* native) override {
+#ifdef UNIAPI_GTK4
+        if (native && offstage_.Active()) OpenPlain();
+#endif
+        return underlay_.Set(native);
+    }
     bool IsAlwaysOnTop() const override { return placement_.IsAlwaysOnTop(); }
     std::vector<Screen> Screens() const override { return placement_.Screens(); }
 
@@ -2954,6 +3188,8 @@ public:
 
     // Its page has drawn after loading (AfterPageDrawn): the window appears.
     void PageDrawn() {
+        waiting_ = false;
+        drawn_ = true;
         if (invisible_) StartRevealTimer(kRevealAfterDrawMs);
     }
 
@@ -2972,25 +3208,69 @@ private:
         revealTimer_ = g_timeout_add(ms, +[](gpointer self) -> gboolean {
             auto* w = static_cast<LinuxWindow*>(self);
             w->revealTimer_ = 0;
+            w->waiting_ = false;
+            w->drawn_ = true;  // after its frame, or it took too long
             w->Reveal();
             return G_SOURCE_REMOVE;
         }, this);
     }
 
     void Reveal() {
+        if (!invisible_) return;
+        // The page as it is now, in its size: drawn first, then shown (PageDrawn).
+        bool resized = false;
+#ifdef UNIAPI_GTK4
+        if (offstage_.Active()) resized = offstage_.TakeResized();
+#endif
+        if (resized) drawn_ = false;
+        if (!drawn_) {
+            if (!waiting_ || resized) WaitUntilDrawn();
+            return;
+        }
         if (revealTimer_) {
             g_source_remove(revealTimer_);
             revealTimer_ = 0;
         }
-        if (!invisible_) return;
         invisible_ = false;
+#ifdef UNIAPI_GTK4
+        if (offstage_.Active()) {  // the window appears, its page drawn
+            offstage_.Leave(false);
+            placement_.Show(options_.activate);
+            return;
+        }
+#endif
         ShowPage(window_, webview_);
     }
+
+#ifdef UNIAPI_GTK4
+    // As the main window's (LinuxBackend::OpenUnseen).
+    void OpenUnseen(bool fullscreen) {
+        if (fullscreen || placement_.OpensInState() || underlay_.HasWidget()) {
+            OpenPlain();
+        } else {
+            drawn_ = waiting_ = false;
+            offstage_.Enter(window_, webview_);
+        }
+    }
+
+    // On screen with its page hidden (HidePage).
+    void OpenPlain() {
+        offstage_.Leave(false);
+        HidePage(GTK_WIDGET(window_), GTK_WIDGET(webview_));
+        placement_.Show(options_.activate);
+    }
+#endif
 
     // As the main window's (LinuxBackend::HideUntilDrawn).
     void HideUntilDrawn() {
         HidePage(GTK_WIDGET(window_), GTK_WIDGET(webview_));
         invisible_ = true;
+        WaitUntilDrawn();
+    }
+
+    void WaitUntilDrawn() {
+        drawn_ = false;
+        waiting_ = true;
         StartRevealTimer(kRevealTimeoutMs);
         AfterPageDrawn(webview_, cancellable_, this);
     }
@@ -3053,6 +3333,9 @@ private:
     void OnDestroyed() {
         closing_ = true;
         if (events_.onClosed) events_.onClosed();  // the core destroys this object later (posted)
+#ifdef UNIAPI_GTK4
+        offstage_.Leave(true);
+#endif
         placement_.Detach();
         underlay_.Detach();
         webview_ = nullptr;
@@ -3074,6 +3357,11 @@ private:
     bool everShown_ = false;
     bool closeAsked_ = false;             // Close: closing without asking (AskClose)
     GtkPlacement placement_;
+#ifdef UNIAPI_GTK4
+    GtkOffstage offstage_;  // not on screen until its page is drawn
+#endif
+    bool drawn_ = false;    // the page has drawn since it was to be shown, or timed out
+    bool waiting_ = false;  // to be shown, waiting for that
     GtkUnderlay underlay_;  // Window::setUnderlay
     bool readyReported_ = false;
     bool handshakeSent_ = false;
