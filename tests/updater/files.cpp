@@ -406,33 +406,60 @@ void Bundle(const fs::path& scratch) {
     refused("more than the .app is refused", {"Mixer.app/Contents/MacOS/mixer", "README"}, "more than the .app");
 }
 #else
-// A program that runs can't be overwritten there, only moved.
+// A program that runs can't be overwritten there, only moved; unless its file has a second name
+// (KeepCopy's hard link, as installing makes one first): then Windows lets the name go. Both ways.
 void Running(const fs::path& scratch) {
     const fs::path at = scratch / "running", program = at / "mixer.exe", fresh = at / "new.exe", trash = at / "trash";
     fs::create_directories(at);
     wchar_t self[32768];
     GetModuleFileNameW(nullptr, self, 32768);
     fs::copy_file(self, program);
-    WriteAll(fresh, "new program");
-    std::wstring command = L"mixer --sleep";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof startup;
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
-        return Check("the running program starts", false, std::to_string(GetLastError()));
+    std::vector<PROCESS_INFORMATION> started;
+    auto start = [&] {
+        std::wstring command = L"mixer --sleep";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof startup;
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+            Check("the running program starts", false, std::to_string(GetLastError()));
+            return false;
+        }
+        started.push_back(process);
+        return true;
+    };
+    auto replaced = [&](const std::string& how, const std::string& id) {
+        Check("a running program is replaced (" + how + ")", ReadAll(program) == "new program" && !fs::exists(fresh) && FileId(program) != id);
+        Check("...and runs on", WaitForSingleObject(started.back().hProcess, 0) == WAIT_TIMEOUT);
+    };
+
+    // The old one kept as a copy, as on a disk without second names: the running file is moved aside.
+    if (start()) {
+        const std::string id = FileId(program);
+        fs::copy_file(program, at / "old.exe");
+        WriteAll(fresh, "new program");
+        Replace(fresh, program, trash);
+        replaced("its old one a copy", id);
+        std::error_code error;
+        Check("...its file moved aside", fs::exists(trash, error) && !fs::is_empty(trash, error));
+        Replace(at / "old.exe", program, trash);
+        Check("...and can be put back", ReadAll(program) == ReadAll(self));
     }
-    const std::string id = FileId(program);
-    KeepCopy(program, at / "old.exe");
-    Replace(fresh, program, trash);
-    Check("a running program is replaced", ReadAll(program) == "new program" && !fs::exists(fresh) && FileId(program) != id);
-    Check("and runs on", WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT);
-    Check("its file moved aside", !fs::is_empty(trash));
-    Replace(at / "old.exe", program, trash);
-    Check("and can be put back", ReadAll(program) == ReadAll(self));
-    TerminateProcess(process.hProcess, 0);  // the one started above
-    WaitForSingleObject(process.hProcess, 10000);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
+    // As installing does it: a second name kept first.
+    if (start()) {
+        const std::string id = FileId(program);
+        KeepCopy(program, at / "old.exe");
+        WriteAll(fresh, "new program");
+        Replace(fresh, program, trash);
+        replaced("its old one a second name", id);
+        Replace(at / "old.exe", program, trash);
+        Check("...and can be put back", ReadAll(program) == ReadAll(self) && FileId(program) == id);
+    }
+    for (PROCESS_INFORMATION& process : started) {  // the ones started above
+        TerminateProcess(process.hProcess, 0);
+        WaitForSingleObject(process.hProcess, 10000);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
 }
 #endif
 

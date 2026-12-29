@@ -153,7 +153,10 @@ struct Test {
         Check("...its memory given back", inUse() == answered, inUse().dump() + ", answered " + answered.dump());
 
         co_await Open("/limited/own.html");
-        r = json::array({co_await Call("own"), co_await Call("open")});
+        // One co_await a statement: MSVC 19.44 fails (C1001) on several in a braced list.
+        r = json::array();
+        r.push_back(co_await Call("own"));
+        r.push_back(co_await Call("open"));
         Check("of the rules that fit, the most specific counts alone",
               r == json::array({"own", Refused("/limited/own.html", "open")}), r.dump());
 
@@ -161,7 +164,9 @@ struct Test {
         co_await Open("/limited/a.html");
         r = co_await Ask(app, "pretend", {"/index.html"});
         const bool moved = r == "/index.html";
-        r = json::array({co_await Call("secret"), co_await Call("open")});
+        r = json::array();
+        r.push_back(co_await Call("secret"));
+        r.push_back(co_await Call("open"));
         Check("a page that changes its address (pushState) keeps its own rights",
               moved && r == json::array({Refused("/limited/a.html", "secret"), "open"}), r.dump());
         co_await Ask(app, "go", {"/limited/own.html"});
@@ -193,7 +198,9 @@ struct Test {
               connected + " " + r.dump());
 
         co_await Open("/limited/%6fwn.html");
-        r = json::array({co_await Call("own"), co_await Call("open")});
+        r = json::array();
+        r.push_back(co_await Call("own"));
+        r.push_back(co_await Call("open"));
         Check("an encoded address is the page it stands for", r == json::array({"own", Refused("/limited/own.html", "open")}), r.dump());
 
         co_await Open("/disk/a.html");
@@ -225,7 +232,10 @@ struct Test {
         other.expose("secretOfItsWindow", [] { return "secret"; });
         other.navigate("/limited/a.html");
         co_await WaitFor([&] { return otherConnected; });
-        r = json::array({co_await Call(other, "open"), co_await Call(other, "secret"), co_await Call(other, "secretOfItsWindow")});
+        r = json::array();
+        r.push_back(co_await Call(other, "open"));
+        r.push_back(co_await Call(other, "secret"));
+        r.push_back(co_await Call(other, "secretOfItsWindow"));
         Check("a further window's page has its page's rights",
               r == json::array({"open", Refused("/limited/a.html", "secret"), Refused("/limited/a.html", "secretOfItsWindow")}), r.dump());
         r = co_await Call("secret");
@@ -233,7 +243,9 @@ struct Test {
 
         std::thread([this] { app.allow("/limited/*", {"secret"}); }).join();
         co_await app.sleep(50ms);
-        r = json::array({co_await Call(other, "open"), co_await Call(other, "secret")});
+        r = json::array();
+        r.push_back(co_await Call(other, "open"));
+        r.push_back(co_await Call(other, "secret"));
         Check("a rule given again replaces the one before (from any thread)",
               r == json::array({Refused("/limited/a.html", "open"), "secret"}), r.dump());
         other.close();
