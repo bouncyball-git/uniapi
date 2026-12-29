@@ -176,6 +176,7 @@ loader linked statically).
 |---|---|---|
 | `UNIAPI_BUILD_EXAMPLES` | `ON` | Build the examples: `hello`, `hello_c`, `uniapi_stream`, `uniapi_pagestream`, `uniapi_logo`, `uniapi_notify` and `uniapi_tray`. |
 | `UNIAPI_BUILD_TESTS` | `ON` | Build the tests (registered with CTest), the two checker apps and the latency probe. |
+| `UNIAPI_BUILD_TOOLS` | `ON` | Build `uniapi-release`, which makes the releases for [the updater](#the-updater-uniapi_updater-updaterincludeuniapiupdaterhpp). |
 | `CMAKE_OSX_DEPLOYMENT_TARGET` | `14.0` | macOS only: the oldest macOS the programs run on (14 or later). |
 | `UNIAPI_GTK` | `auto` | Linux only: `auto` uses GTK 4 + `webkitgtk-6.0` if installed, GTK 3 + `webkit2gtk-4.1` otherwise; `4` or `3` insists on one. CMake prints which it took. |
 | `UNIAPI_STREAM_EMBED_WEB` | `ON` | Compile uniapi_stream's `web/` folder into the program. `OFF` reads it from the source folder instead, so you can edit HTML/JS and press F5 without rebuilding. |
@@ -194,7 +195,7 @@ CMake's default is replaced, at a build folder's first configure; other flags, o
 afterwards (`-DCMAKE_CXX_FLAGS_RELEASE=...`), stay, and a project that adds uniapi keeps its own.
 
 To use the library in your own CMake project, add this repository with `add_subdirectory`
-or `FetchContent` (set `UNIAPI_BUILD_EXAMPLES` and `UNIAPI_BUILD_TESTS` to `OFF`), link
+or `FetchContent` (set `UNIAPI_BUILD_EXAMPLES`, `UNIAPI_BUILD_TESTS` and `UNIAPI_BUILD_TOOLS` to `OFF`), link
 `uniapi`, and embed your pages. It builds along with your app; there is no separate SDK
 install, since the library is only a few source files:
 
@@ -413,9 +414,12 @@ inside the app on GTK 3; skipped on GTK 4, which can't make events: `--by-hand` 
 `uniapi_strict_test --exit` and `--loose --exit` (`strictCalls` refusing an extra argument and
 an unknown field, and the default letting them through), `uniapi_permissions_test --exit`
 (`allow()`: what each page may use, and a page that changes its address, rewrites itself or
-comes Back under another's name keeping its own rights) and `uniapi_tray_test --exit` (icons in the real tray, their menus chosen through the platform
+comes Back under another's name keeping its own rights), `uniapi_tray_test --exit` (icons in the real tray, their menus chosen through the platform
 where it can be driven, `remove()` and the App's end taking them away, the C API; it passes
-saying so where the desktop has no tray). Each run opens a window
+saying so where the desktop has no tray), `uniapi_updater_files_test` (no window: releases and
+archives to take or refuse, and the swap with the process ended before every change it makes) and
+`uniapi_updater_test` (Linux: real apps that update themselves from a server on this machine, also
+to a version that doesn't come up; ctest gives it its arguments). Each run opens a window
 (without taking keyboard focus), prints
 every check, and exits with 0 only if all of them pass. The API test (C++20) checks calls in
 both directions, errors, events, binary data both ways (through shared memory: copied once, or
@@ -727,6 +731,64 @@ app.onCloseRequested = [&](uniapi::CloseReason reason) {
 - `examples/uniapi_tray` (`--hidden`: in the tray only, as an app started at login). C:
   `uniapi/tray.h` (`uniapi_tray_new`, `_set_menu`, `_set_icon`, `_set_tooltip`, `_on_click`,
   `_free`, `uniapi_tray_available`).
+
+### The updater (`uniapi_updater`, `updater/include/uniapi/updater.hpp`)
+
+*API guide: [The updater](https://bouncyball-git.github.io/uniapi/doc/api.html#updater)*
+
+The app brings itself up to date: it finds a newer version, downloads it, checks that it comes
+from you, puts it in place of the old one and starts it. Linux so far.
+
+```cpp
+#include <uniapi/updater.hpp>                // target_link_libraries(myapp PRIVATE uniapi_updater)
+
+uniapi::updater::Updater updater(app, {      // right after the App, at every start
+    "org.example.mixer",                     // the app's id, as in the release
+    "1.3.0",                                 // this version: one to four numbers
+    "https://example.org/mixer/update.json", // where releases are announced
+    {"<your public key>"},                   // or two: a release signed with either counts
+});
+updater.onAvailable = [&](const uniapi::updater::Release& r) { app.emit("update.available", r.version); };
+updater.onReady = [&] { app.emit("update.ready", nullptr); };
+updater.onError = [&](const std::string& why) { app.emit("update.error", why); };
+app.expose("update.download", [&] { updater.download(); });
+app.expose("update.restart", [&] { updater.restart(); });
+updater.check();
+```
+
+You make the releases with `uniapi-release` (built with the project) and put what it writes on a
+web server:
+
+```
+uniapi-release key mixer.key                 # once: the private key's file; shows the public key
+cmake --install build --prefix dist/linux
+uniapi-release make --id org.example.mixer --version 1.4.0 --notes notes.txt \
+    --url https://example.org/mixer/ --key mixer.key --out web linux-x64=dist/linux
+```
+
+- **Keep the private key secret, and a copy of it safe.** The app takes only what was signed with
+  it, so whoever takes over the server can't put a program on people's machines. Lost, it can't be
+  replaced: installed copies accept nothing else. That is what a second key is for: make both at
+  the start, and keep the second one elsewhere.
+- It does nothing by itself: `check()` looks, `download()` downloads and checks (`onProgress`),
+  `restart()` ends the app as `quit()` does, without asking, and starts the new version with the
+  same arguments. `installOnExit()` installs when the app ends by itself; `cancel()` ends a check
+  or a download. What isn't installed by the end of the app is thrown away.
+- Refused: a wrong signature, size or checksum, another app's release, a version that isn't newer,
+  an address that isn't https (this machine itself is let through, for tests), an archive with a
+  file that leads elsewhere, or a link.
+- The files are swapped when the `App` is destroyed, so let `main()` return. Whatever happens
+  then (an error, the program killed), the next start finds the old version or the new one, whole.
+- **A version that doesn't come up is taken back**: if its page didn't connect in two starts, the
+  third puts the old version back and starts it, and that release comes with `failedBefore`. An app
+  whose page never calls `uniapi.connect()` says `cameUp()` itself. A program that fails before
+  the `Updater` is made can't be helped: update to each release once yourself first.
+- `canInstall()` is false where the program's folder isn't writable or a package manager keeps it
+  (`/usr`, a Flatpak). `check()` still works: tell the person, and open your download page.
+- The release holds the installed files (`bin/mixer`, `lib/mixer/...`), and the app must be
+  installed the same way. Files that aren't in it stay, also those a former version brought. The
+  desktop entry isn't replaced: it holds the path of the place it was installed to.
+- C: `uniapi/updater.h` (`uniapi_updater_new`, `_check`, `_download`, `_restart`...).
 
 ### Notifications
 
@@ -1298,9 +1360,11 @@ tests/icon/              icon test: what uniapi_icon() writes into a Windows pro
 tests/placement/         placement test: position, size, state, remembered (run with ctest)
 tests/trayicon/          tray test: icons, menus, removal, the C API (run with ctest)
 tests/permissions/       permissions test: App::allow and the ways round it (run with ctest)
+tests/updater/           updater tests: releases, the swap, real updates (Linux; run with ctest)
 tests/strict/            strict calls test: strictCalls on and off (run with ctest)
 tests/modal/             modal test (Linux): a modal window keeps clicks from the main window
 tray/                    the tray: uniapi_tray, linked by apps that use it (tray.hpp, tray.h)
+updater/                 the updater: uniapi_updater, linked by apps that use it (updater.hpp, updater.h); release/: uniapi-release; monocypher/: Ed25519 (BSD-2-Clause or CC0)
 tests/checker/           checker app: the checks by hand (dialogs, alert, window), C++
 tests/checker_c/         the same through the C API
 tests/latency/           latency probe: messages each way, C++'s answer to a click

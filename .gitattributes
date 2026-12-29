@@ -5,3 +5,6 @@
 # Shell scripts keep Unix line endings, whatever the editor or OS they were saved on: bash
 # can't run a script with Windows line endings.
 *.sh text eol=lf
+
+# Signed to the last byte: never touched (tests/updater/files).
+*.feed -text

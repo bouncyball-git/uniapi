@@ -1,0 +1,51 @@
+{
+ "app": "org.example.mixer",
+ "keys": [
+  "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+  "gTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q="
+ ],
+ "feeds": {
+  "good.feed": "",
+  "good-second-key.feed": "",
+  "good-unknown-fields.feed": "",
+  "good-no-notes.feed": "",
+  "stranger.feed": "signature is wrong",
+  "changed-version.feed": "signature is wrong",
+  "changed-end.feed": "signature is wrong",
+  "changed-line-ends.feed": "no signature",
+  "signed-without-name.feed": "signature is wrong",
+  "unsigned.feed": "no signature",
+  "no-body.feed": "no signature",
+  "empty.feed": "no signature",
+  "other-format.feed": "no signature",
+  "short-signature.feed": "no signature",
+  "two-spaces.feed": "no signature",
+  "other-app.feed": "another app",
+  "bad-version.feed": "version isn't one",
+  "no-version.feed": "can't be read",
+  "no-json.feed": "can't be read",
+  "no-files.feed": "can't be read",
+  "negative-size.feed": "can't be read"
+ },
+ "zips": {
+  "good.zip": "",
+  "up.zip": "leads elsewhere",
+  "up-inside.zip": "leads elsewhere",
+  "absolute.zip": "leads elsewhere",
+  "drive.zip": "leads elsewhere",
+  "backslash.zip": "leads elsewhere",
+  "up-folder.zip": "leads elsewhere",
+  "device.zip": "leads elsewhere",
+  "dot-end.zip": "leads elsewhere",
+  "link.zip": "a link",
+  "twice.zip": "two files",
+  "encrypted.zip": "encrypted",
+  "damaged.zip": "damaged",
+  "bigger-than-said.zip": "damaged",
+  "cut-off.zip": "no zip",
+  "list-outside.zip": "cut off",
+  "file-outside.zip": "cut off",
+  "nothing.zip": "empty",
+  "no-zip.zip": "no zip"
+ }
+}

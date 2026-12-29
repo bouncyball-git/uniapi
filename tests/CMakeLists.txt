@@ -220,6 +220,27 @@ add_test(NAME permissions.shared-memory COMMAND uniapi_permissions_test --exit)
 add_test(NAME permissions.fetch COMMAND uniapi_permissions_test --no-shared-memory --exit)
 set_tests_properties(permissions.shared-memory permissions.fetch PROPERTIES TIMEOUT 100 RUN_SERIAL TRUE)
 
+# The updater tests: what counts as a release, unpacking, and the swap ended at every step (no
+# window); then real apps that update themselves from a server on this machine (Linux so far).
+if(TARGET uniapi_updater)
+    add_executable(uniapi_updater_files_test updater/files.cpp)
+    set_target_properties(uniapi_updater_files_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    # uniapi: miniz, which the updater takes from it.
+    target_link_libraries(uniapi_updater_files_test PRIVATE uniapi_updater_files uniapi)
+    add_test(NAME updater.files COMMAND uniapi_updater_files_test "${CMAKE_CURRENT_SOURCE_DIR}/updater/files")
+    set_tests_properties(updater.files PROPERTIES TIMEOUT 60)
+
+    add_executable(uniapi_updater_test updater/main.cpp updater/capp.c)
+    set_target_properties(uniapi_updater_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    target_include_directories(uniapi_updater_test PRIVATE "${PROJECT_SOURCE_DIR}/src")  # an app for both APIs (c_internal.hpp)
+    target_compile_definitions(uniapi_updater_test PRIVATE UNIAPI_UPDATER_FILES="${CMAKE_CURRENT_SOURCE_DIR}/updater/files")
+    target_link_libraries(uniapi_updater_test PRIVATE uniapi_updater uniapi_updater_files uniapi)
+    uniapi_embed(uniapi_updater_test updater_web "${CMAKE_CURRENT_SOURCE_DIR}/updater/web")
+    add_dependencies(uniapi_updater_test uniapi_release)
+    add_test(NAME updater.update COMMAND uniapi_updater_test $<TARGET_FILE:uniapi_release> $<TARGET_FILE_DIR:uniapi_webext>)
+    set_tests_properties(updater.update PROPERTIES TIMEOUT 200 RUN_SERIAL TRUE)
+endif()
+
 # The modal test (Linux): a modal window keeps clicks from the main window. GTK 3: clicks made
 # inside the app (modal/linux.cpp), automatic. GTK 4 can't make events: there ctest counts it as
 # skipped (exit code 3); --by-hand has you click.

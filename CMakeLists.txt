@@ -36,6 +36,7 @@ endif()
 
 option(UNIAPI_BUILD_EXAMPLES "Build the examples in examples/ (hello, hello_c, uniapi_stream, uniapi_pagestream, uniapi_logo, uniapi_notify, uniapi_tray)" ON)
 option(UNIAPI_BUILD_TESTS "Build the tests in tests/ (self-test, C API test) and register them with CTest" ON)
+option(UNIAPI_BUILD_TOOLS "Build uniapi-release, which makes the updater's releases" ON)
 
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
@@ -365,6 +366,9 @@ endif()
 
 # The tray, linked by apps that use it (uniapi_tray).
 add_subdirectory(tray)
+# The updater, linked by apps that bring themselves up to date (uniapi_updater), and
+# uniapi-release, which makes their releases.
+add_subdirectory(updater)
 
 # --- Examples and tests -------------------------------------------------------------------
 
