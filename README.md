@@ -418,8 +418,8 @@ comes Back under another's name keeping its own rights), `uniapi_tray_test --exi
 where it can be driven, `remove()` and the App's end taking them away, the C API; it passes
 saying so where the desktop has no tray), `uniapi_updater_files_test` (no window: releases and
 archives to take or refuse, and the swap with the process ended before every change it makes) and
-`uniapi_updater_test` (Linux: real apps that update themselves from a server on this machine, also
-to a version that doesn't come up; ctest gives it its arguments). Each run opens a window
+`uniapi_updater_test` (real apps that update themselves from a server on this machine, also
+to a version that doesn't come up; ctest gives it its arguments; not run on Windows and macOS yet). Each run opens a window
 (without taking keyboard focus), prints
 every check, and exits with 0 only if all of them pass. The API test (C++20) checks calls in
 both directions, errors, events, binary data both ways (through shared memory: copied once, or
@@ -737,7 +737,9 @@ app.onCloseRequested = [&](uniapi::CloseReason reason) {
 *API guide: [The updater](https://bouncyball-git.github.io/uniapi/doc/api.html#updater)*
 
 The app brings itself up to date: it finds a newer version, downloads it, checks that it comes
-from you, puts it in place of the old one and starts it. Linux so far.
+from you, puts it in place of the old one and starts it. On Windows and macOS installing is
+written, but switched off until its tests have passed there: `canInstall()` is false, and `check()`
+still tells of a new version.
 
 ```cpp
 #include <uniapi/updater.hpp>                // target_link_libraries(myapp PRIVATE uniapi_updater)
@@ -787,7 +789,8 @@ uniapi-release make --id org.example.mixer --version 1.4.0 --notes notes.txt \
   (`/usr`, a Flatpak). `check()` still works: tell the person, and open your download page.
 - The release holds the installed files (`bin/mixer`, `lib/mixer/...`), and the app must be
   installed the same way. Files that aren't in it stay, also those a former version brought. The
-  desktop entry isn't replaced: it holds the path of the place it was installed to.
+  desktop entry isn't replaced: it holds the path of the place it was installed to. A macOS app is
+  replaced as a whole (`macos-arm64=dist/Mixer.app`), whatever name the person gave the `.app`.
 - C: `uniapi/updater.h` (`uniapi_updater_new`, `_check`, `_download`, `_restart`...).
 
 ### Notifications
@@ -1360,7 +1363,7 @@ tests/icon/              icon test: what uniapi_icon() writes into a Windows pro
 tests/placement/         placement test: position, size, state, remembered (run with ctest)
 tests/trayicon/          tray test: icons, menus, removal, the C API (run with ctest)
 tests/permissions/       permissions test: App::allow and the ways round it (run with ctest)
-tests/updater/           updater tests: releases, the swap, real updates (Linux; run with ctest)
+tests/updater/           updater tests: releases, the swap, real updates (`ctest -R updater`)
 tests/strict/            strict calls test: strictCalls on and off (run with ctest)
 tests/modal/             modal test (Linux): a modal window keeps clicks from the main window
 tray/                    the tray: uniapi_tray, linked by apps that use it (tray.hpp, tray.h)

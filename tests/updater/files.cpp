@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The updater without a window: what counts as a release, unpacking, and the swap, with the
-// process ended before every single change it makes to the disk. The files in files/ are made by
+// process ended before every single change it makes to the disk (an exception nothing catches: from
+// there on nothing more is done). The files in files/ are made by
 // files/make.py, without uniapi's code. Exits with 0 when every check passes.
 
 #include "disk.hpp"
@@ -13,8 +14,11 @@
 
 #include <nlohmann/json.hpp>
 
-#include <sys/wait.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -24,6 +28,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -163,7 +168,9 @@ void Files(const fs::path& files, const fs::path& scratch) {
             const std::string& big = tree["lib/mixer/big.txt"];
             Check("its files are whole", tree.size() == 4 && tree["bin/mixer"] == "#!/bin/sh\necho mixer\n" && tree["lib/mixer/größe.txt"] == "stored" &&
                   tree["lib/mixer/empty"].empty() && big.size() == 318890 && big.substr(big.size() - 11) == "line 29999\n", std::to_string(big.size()));
+#ifndef _WIN32
             Check("its program can be run, its data can't", access((to / "bin/mixer").c_str(), X_OK) == 0 && access((to / "lib/mixer/big.txt").c_str(), X_OK) != 0);
+#endif
         }
     }
     try {
@@ -209,37 +216,29 @@ Files_ New() {
     return files;
 }
 
-// Runs fn in a process of its own that ends before the change number `at` (counted from 0).
-// True if it got that far.
+// The process ends here. Not a std::exception: the installer doesn't catch it.
+struct Ended {};
+
+// Runs fn up to the change number `at` (counted from 0). True if it got that far.
 bool EndedBefore(int at, const std::function<void(const Step&)>& fn) {
-    std::fflush(stdout);
-    const pid_t child = fork();
-    if (child == 0) {
-        int count = 0;
-        try {
-            fn([&] {
-                if (count++ == at) _exit(9);
-            });
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "    %s\n", e.what());
-            _exit(1);
-        }
-        _exit(0);
+    int count = 0;
+    try {
+        fn([&] {
+            if (count++ == at) throw Ended();
+        });
+    } catch (const Ended&) {
+        return true;
+    } catch (const std::exception& e) {
+        Check("a process of the swap", false, e.what());
     }
-    int status = 0;
-    waitpid(child, &status, 0);
-    if (!WIFEXITED(status) || (WEXITSTATUS(status) != 9 && WEXITSTATUS(status) != 0)) {
-        Check("a process of the swap", false, "it failed");
-        return false;
-    }
-    return WEXITSTATUS(status) == 9;
+    return false;
 }
 
 void Swap(const fs::path& scratch) {
     const fs::path at = scratch / "app";
     {
         Place place(at);
-        Check("planned: the program last, the root found", place.state.files.back().name == "bin/mixer" && place.state.root == at.string());
+        Check("planned: the program last, the root found", place.state.files.back().name == "bin/mixer" && place.state.root == at.u8string());
         Check("installed", Install(place.folder, place.state) && place.state.state == "installed" && place.Installed() == New());
         State read;
         Check("and noted", ReadState(place.folder, read) && read.state == "installed" && read.to == "1.1" && read.files.size() == 4);
@@ -326,11 +325,13 @@ void Swap(const fs::path& scratch) {
     refused("a release without the program is refused", {"bin/other", "lib/mixer/ext.so"}, "no program named");
     refused("a release laid out in another way is refused", {"programs/mixer"}, "installed in another way");
     refused("a file where a folder is, is refused", {"bin/mixer", "lib/mixer"}, "a folder where");
+#ifndef _WIN32
     if (geteuid() != 0) {
         refused("a folder that isn't writable is refused", {"bin/mixer", "lib/new"}, "can't write", [](Place& place) {
             fs::permissions(place.root / "lib", fs::perms::owner_read | fs::perms::owner_exec);
         });
     }
+#endif
 
     Place place(at);
     FolderLock one, two;
@@ -338,28 +339,132 @@ void Swap(const fs::path& scratch) {
     one.Release();
     Check("and free again after it", two.Take(place.folder));
     Check("no lock on what isn't there", !one.Take(at / "nothing"));
-    fs::create_directory_symlink(place.folder, at / "link");
     two.Release();
+#ifndef _WIN32  // (a link takes special rights there)
+    fs::create_directory_symlink(place.folder, at / "link");
     Check("nor through a link", !one.Take(at / "link"));
+#endif
 }
+
+// A macOS app: the whole of Mixer.app changes places with the new one. (The code is the same on
+// Linux, which has that call too.)
+#ifndef _WIN32
+void Bundle(const fs::path& scratch) {
+    const Files_ before = {{"Contents/MacOS/mixer", "old program"}, {"Contents/Info.plist", "old"}, {"Contents/Resources/gone", "x"}};
+    const Files_ after = {{"Contents/MacOS/mixer", "new program"}, {"Contents/Info.plist", "new"}, {"Contents/Resources/added", "y"}};
+    const fs::path at = scratch / "Applications", app = at / "My Mixer.app";  // the person gave it another name
+    const fs::path program = app / "Contents" / "MacOS" / "mixer", folder = UpdateFolder(program);
+    Check("a .app is one thing, its update beside it", folder == at / ".My Mixer.app.update");
+    std::vector<std::string> names;
+    for (const auto& [name, data] : after) names.push_back("Mixer.app/" + name);
+    auto lay = [&] {
+        fs::remove_all(at);
+        for (const auto& [name, data] : before) WriteAll(app / name, data);
+        for (const auto& [name, data] : after) WriteAll(folder / "new" / "Mixer.app" / name, data);
+        return Plan(folder, program, names, "1.0", "1.1");
+    };
+    State state = lay();
+    Check("a .app installed", Install(folder, state) && state.state == "installed" && Tree(app) == after);
+    Restore(folder, state);
+    Check("and the old one put back", state.state == "restored" && Tree(app) == before);
+    int ends = 0, wrong = 0;
+    for (const bool back : {false, true}) {
+        for (int first = 0;; ++first) {
+            bool reached = false;
+            for (int second = 0;; ++second) {
+                state = lay();
+                if (back) Install(folder, state);
+                reached = EndedBefore(first, [&](const Step& step) { back ? Restore(folder, state, step) : void(Install(folder, state, step)); });
+                if (!reached) break;
+                ++ends;
+                const bool again = EndedBefore(second, [&](const Step& step) {
+                    if (ReadState(folder, state)) Recover(folder, state, step);
+                });
+                if (!ReadState(folder, state)) {
+                    ++wrong;
+                } else {
+                    Recover(folder, state);
+                    if (Tree(app) != (state.state == "installed" ? after : before)) ++wrong;
+                }
+                if (!again) break;
+            }
+            if (!reached) break;
+        }
+    }
+    Check("a .app, ended at every change: one version, whole (" + std::to_string(ends) + " ways)", wrong == 0 && ends > 6, std::to_string(wrong) + " wrong");
+    auto refused = [&](const std::string& name, const std::vector<std::string>& files, const std::string& want) {
+        lay();
+        std::string got = "it was taken";
+        try {
+            Plan(folder, program, files, "1.0", "1.1");
+        } catch (const std::exception& e) {
+            got = e.what();
+        }
+        Check(name, got.find(want) != std::string::npos, got);
+    };
+    refused("a release that isn't a .app is refused for one", {"bin/mixer"}, "installed in another way");
+    refused("more than the .app is refused", {"Mixer.app/Contents/MacOS/mixer", "README"}, "more than the .app");
+}
+#else
+// A program that runs can't be overwritten there, only moved.
+void Running(const fs::path& scratch) {
+    const fs::path at = scratch / "running", program = at / "mixer.exe", fresh = at / "new.exe", trash = at / "trash";
+    fs::create_directories(at);
+    wchar_t self[32768];
+    GetModuleFileNameW(nullptr, self, 32768);
+    fs::copy_file(self, program);
+    WriteAll(fresh, "new program");
+    std::wstring command = L"mixer --sleep";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+        return Check("the running program starts", false, std::to_string(GetLastError()));
+    }
+    const std::string id = FileId(program);
+    KeepCopy(program, at / "old.exe");
+    Replace(fresh, program, trash);
+    Check("a running program is replaced", ReadAll(program) == "new program" && !fs::exists(fresh) && FileId(program) != id);
+    Check("and runs on", WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT);
+    Check("its file moved aside", !fs::is_empty(trash));
+    Replace(at / "old.exe", program, trash);
+    Check("and can be put back", ReadAll(program) == ReadAll(self));
+    TerminateProcess(process.hProcess, 0);  // the one started above
+    WaitForSingleObject(process.hProcess, 10000);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+}
+#endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 2 && std::string(argv[1]) == "--sleep") {  // the program that runs, in Running
+        Sleep(60000);
+        return 0;
+    }
+#endif
     if (argc != 2) {
         std::fprintf(stderr, "usage: uniapi_updater_files_test <tests/updater/files>\n");
         return 2;
     }
-    std::string scratch = (fs::temp_directory_path() / "uniapi_updater_XXXXXX").string();
-    if (!mkdtemp(scratch.data())) return 2;
+    const fs::path scratch = fs::temp_directory_path() / ("uniapi_updater_" + std::to_string(std::random_device()()));
+    if (!fs::create_directory(scratch)) return 2;
     try {
         Texts();
         Files(argv[1], scratch);
         Swap(scratch);
+#ifdef _WIN32
+        Running(scratch);
+#else
+        Bundle(scratch);
+#endif
     } catch (const std::exception& e) {
         Check("the test runs through", false, e.what());
     }
-    fs::remove_all(scratch);
+    std::error_code error;
+    fs::remove_all(scratch, error);
     std::printf("%d passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;
 }

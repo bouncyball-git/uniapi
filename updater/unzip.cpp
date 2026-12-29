@@ -97,13 +97,13 @@ void Extract(Input& in, const Entry& entry, const std::filesystem::path& to, con
 
     std::filesystem::create_directories(to.parent_path());
     std::ofstream out(to, std::ios::binary | std::ios::trunc);
-    if (!out) throw std::runtime_error("can't write " + to.string());
+    if (!out) throw std::runtime_error("can't write " + to.u8string());
     uint64_t written = 0;
     mz_ulong crc = MZ_CRC32_INIT;
     auto put = [&](const uint8_t* data, size_t size) {
         if (size > entry.size - written) Bad("it is damaged");
         crc = mz_crc32(crc, data, size);
-        if (!out.write(reinterpret_cast<const char*>(data), std::streamsize(size))) throw std::runtime_error("can't write " + to.string() + " (disk full?)");
+        if (!out.write(reinterpret_cast<const char*>(data), std::streamsize(size))) throw std::runtime_error("can't write " + to.u8string() + " (disk full?)");
         written += size;
     };
 

@@ -87,7 +87,7 @@ struct Updater::Impl : std::enable_shared_from_this<Updater::Impl> {
     int endingStep = 0;
 
     bool CanInstall() const {
-        return !program.empty() && RunningProgram() == program.string() && !ManagedPlace(program.string()) && Writable(program.parent_path());
+        return InstallsHere() && !program.empty() && RunningProgram() == program.u8string() && !ManagedPlace(program.u8string()) && Replaceable(program);
     }
 
     template <typename... Args>
@@ -122,17 +122,17 @@ struct Updater::Impl : std::enable_shared_from_this<Updater::Impl> {
 
 // What the last run left: a version just installed (does it come up?), or half of an installation.
 void Updater::Impl::Start() {
-    program = RunningProgram();
+    program = fs::u8path(RunningProgram());
     if (program.empty()) return;
     folder = UpdateFolder(program);
     std::error_code error;
     if (!fs::exists(folder, error) || !lock.Take(folder)) return;  // (another copy of the app is at it)
-    if (!ReadState(folder, state) || state.state == "ready") {     // downloaded, never installed
+    if (!ReadState(folder, state) || state.state == "ready" || state.state == "done") {  // downloaded, never installed; or it came up
         Remove(folder);
         lock.Release();
         return;
     }
-    state.root = RootOf(program, state.program).string();  // the app's folder may have been moved
+    state.root = RootOf(program, state).u8string();  // the app's folder may have been moved
     Recover(folder, state);
     if (state.state == "installed" && state.to == options.version) {
         if (state.starts >= kStarts) {
@@ -150,7 +150,7 @@ void Updater::Impl::Start() {
     if (state.state == "restored") {
         failedVersion = state.to;  // (the note stays until the next download)
         if (RunningProgram().empty()) {  // this process is the version that was taken back
-            if (StartAfterExit(program.string())) std::exit(0);
+            if (StartAfterExit(program.u8string())) std::exit(0);
             throw std::runtime_error("the version before was put back, but couldn't be started");
         }
     } else {
@@ -167,6 +167,15 @@ void Updater::Impl::CameUp() {
     if (!confirming) return;
     app->cancel(confirming);
     confirming = 0;
+    // First of all the note: what can't be removed now (Windows: a file someone has open) must
+    // not make the next start count on.
+    std::error_code error;
+    if (!fs::remove(folder / "state.json", error)) {
+        Guarded("noting that this version came up", [&] {
+            state.state = "done";
+            WriteState(folder, state);
+        });
+    }
     Remove(folder);
     lock.Release();
 }
@@ -185,7 +194,7 @@ void Updater::Impl::Get(const std::string& url, int redirects, std::function<voi
         if (redirects <= 0) return done("the server sends from one address to the next without an end");
         Get(to, redirects - 1, data, done);
     };
-    fetch = StartFetch(url, std::move(events));
+    fetch = StartFetch([this](std::function<void()> fn) { app->post(std::move(fn)); }, url, std::move(events));
 }
 
 void Updater::Impl::Check() {
@@ -229,8 +238,9 @@ void Updater::Impl::Download() {
         Remove(folder);
         lock.Release();
     }
-    if (!fs::create_directory(folder, error)) return Fail("can't make a folder in " + folder.parent_path().string());
+    if (!fs::create_directory(folder, error)) return Fail("can't make a folder in " + folder.parent_path().u8string());
     fs::permissions(folder, fs::perms::owner_all, error);
+    Hide(folder);
     if (!lock.Take(folder)) return Fail("another copy of the app is being updated");
     zip.open(folder / "download.zip", std::ios::binary | std::ios::trunc);
     hash = std::make_unique<Sha512>();
@@ -327,7 +337,7 @@ void Updater::Impl::End() {
     }
     phase = Phase::Idle;
     lock.Release();
-    if (restartWanted && !StartAfterExit(program.string())) std::fprintf(stderr, "uniapi: the new version couldn't be started\n");
+    if (restartWanted && !StartAfterExit(program.u8string())) std::fprintf(stderr, "uniapi: the new version couldn't be started\n");
 }
 
 Updater::Updater(App& app, Options options) : impl_(std::make_shared<Impl>()) {

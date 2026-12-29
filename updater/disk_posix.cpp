@@ -5,24 +5,38 @@
 #include "disk.hpp"
 
 #include <fcntl.h>
+#include <stdio.h>  // renameat2, renamex_np
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <cerrno>
+#include <system_error>
 
 namespace uniapi::updater {
 
 void Flush(const std::filesystem::path& path) {
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    fsync(fd);
+#ifdef __APPLE__
+    if (fcntl(fd, F_FULLFSYNC) != 0)  // fsync leaves it in the drive's own memory
+#endif
+        fsync(fd);
     close(fd);
 }
 
 bool Writable(const std::filesystem::path& folder) { return access(folder.c_str(), W_OK | X_OK) == 0; }
 
+void Hide(const std::filesystem::path&) {}
+
+std::string FileId(const std::filesystem::path& path) {
+    struct stat s {};
+    return stat(path.c_str(), &s) == 0 ? std::to_string(s.st_dev) + ":" + std::to_string(s.st_ino) : "";
+}
+
 bool SameFile(const std::filesystem::path& a, const std::filesystem::path& b) {
-    struct stat x {}, y {};
-    return stat(a.c_str(), &x) == 0 && stat(b.c_str(), &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+    const std::string id = FileId(a);
+    return !id.empty() && id == FileId(b);
 }
 
 void KeepCopy(const std::filesystem::path& from, const std::filesystem::path& to) {
@@ -38,6 +52,19 @@ void KeepCopy(const std::filesystem::path& from, const std::filesystem::path& to
     std::filesystem::rename(part, to);
 }
 
+void Replace(const std::filesystem::path& from, const std::filesystem::path& to, const std::filesystem::path&) {
+    std::filesystem::rename(from, to);
+}
+
+void Exchange(const std::filesystem::path& a, const std::filesystem::path& b) {
+#ifdef __APPLE__
+    const int failed = renamex_np(a.c_str(), b.c_str(), RENAME_SWAP);
+#else
+    const int failed = renameat2(AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), RENAME_EXCHANGE);
+#endif
+    if (failed) throw std::filesystem::filesystem_error("can't change places", a, b, std::error_code(errno, std::generic_category()));
+}
+
 bool FolderLock::Take(const std::filesystem::path& folder) {
     Release();
     const int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -49,13 +76,13 @@ bool FolderLock::Take(const std::filesystem::path& folder) {
         close(fd);
         return false;
     }
-    fd_ = fd;
+    handle_ = fd;
     return true;
 }
 
 void FolderLock::Release() {
-    if (fd_ >= 0) close(fd_);
-    fd_ = -1;
+    if (Held()) close(int(handle_));
+    handle_ = kNone;
 }
 
 }  // namespace uniapi::updater

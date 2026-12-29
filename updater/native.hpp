@@ -4,7 +4,8 @@
 
 #pragma once
 
-// What the updater needs of the platform (native_linux.cpp).
+// What the updater needs of the platform (native_linux.cpp, native_macos.mm, native_windows.cpp;
+// start_posix.cpp).
 
 #include <functional>
 #include <memory>
@@ -26,9 +27,14 @@ struct FetchEvents {
     std::function<void(const char* data, size_t size)> data;
     std::function<void(const std::string& error)> done;  // "": all of it came
 };
-std::unique_ptr<Fetch> StartFetch(const std::string& url, FetchEvents events);
+using Post = std::function<void(std::function<void()>)>;  // App::post
+std::unique_ptr<Fetch> StartFetch(const Post& post, const std::string& url, FetchEvents events);
 
-// The running program's file, by the name it was started from; "" where it can't be told, or
+// Whether installing is switched on here. On Windows and macOS only with UNIAPI_UPDATER_TRY=1 in
+// the environment (the test sets it), until tests/updater has passed there.
+bool InstallsHere();
+
+// The running program's file (UTF-8), by the name it was started from; "" where it can't be told, or
 // where another file has taken that name since.
 std::string RunningProgram();
 // Whether someone else keeps the programs in that place up to date (/usr, a Flatpak...).

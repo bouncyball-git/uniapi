@@ -5,7 +5,8 @@
  */
 
 /* uniapi updater for C: the app brings itself up to date (see uniapi/updater.hpp). Link
- * uniapi_updater. Linux so far. Use it on the UI thread, as the app.
+ * uniapi_updater. On Windows and macOS installing is switched off until its tests have passed
+ * there (uniapi_updater_can_install is 0). Use it on the UI thread, as the app.
  *
  *   static void on_available(void* user, const uniapi_update_release* release) { ... }
  *
