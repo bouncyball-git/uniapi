@@ -229,6 +229,7 @@ tr.group td { background: var(--lane); font: 600 12px/1.3 var(--font-mono); lett
         <a href="#latency">Latency</a>
         <a href="#coroutines">Coroutines (C++20)</a>
         <a href="#pages">Serving pages</a>
+        <a href="#permissions">Permissions</a>
         <a href="#windows">More windows</a>
         <a href="#hiding">Hiding, showing, closing</a>
         <a href="#desktop">Links, drops, clipboard</a>
@@ -1127,6 +1128,35 @@ app.serve(my_web);                    <span class="c">// web/index.html is serve
     </div>
 </section>
 
+<!-- ============================================================ PERMISSIONS -->
+<section id="permissions">
+    <h2>Permissions: which page may call what</h2>
+    <div class="prose">
+        <p>Only the app's own pages, in the window itself, can talk to C++: other sites can't, nor can iframes from other sites. Among the app's own pages, each may use everything, until you say otherwise with <code>App::allow</code>. Do so when a page shows something you don't fully control (help, release notes, a project's own HTML): a stranger's script on it then reaches only what that page may use.</p>
+    </div>
+<pre>app.allow("/index.html",    {"*"});                          <span class="c">// everything</span>
+app.allow("/settings.html", {"settings.*", "update.*"});
+app.allow("/help/*",        {"search", "update.available"});  <span class="c">// every page in /help/</span></pre>
+    <div class="prose">
+        <ul>
+            <li><strong>Without a rule, every page may use everything.</strong> After the first <code>allow()</code>, a page without a rule may use nothing.</li>
+            <li><strong>A name covers what the page sends under it:</strong> calls, events (<code>app.emit</code>) and sinks. What C++ sends (calls, events, streams) isn't limited.</li>
+            <li><strong>A <code>*</code> stands at the end only</strong>, of a page or a name. Of several rules that fit a page the most specific counts alone; they aren't added together.</li>
+            <li><strong>The rule goes with the page, not the window.</strong> The same page has the same rights in every window.</li>
+            <li><strong>The same page allowed again replaces its rule</strong>, from its next call on (a sink it newly may use: from its next load). An empty list leaves it nothing.</li>
+            <li><strong>Refused:</strong> a call is rejected with <code>"/help/a.html" may not call "project.save"</code>, whether or not there is such a function; an event is ignored; a sink isn't there. Each is reported once on stderr.</li>
+            <li><strong>The page is the one really loaded</strong>, not what its address says: <code>history.pushState</code>, <code>document.open()</code> or going Back to a made-up address don't change its rights. It is known by its file's exact name; a page from <code>serveDirectory()</code> opened under another spelling (<code>/help//a.html</code>, other case) may use nothing.</li>
+        </ul>
+        <p>What rules don't do:</p>
+        <ul>
+            <li>Keep scripts within one page apart. Content you don't trust belongs on a page of its own, or in <code>&lt;iframe sandbox="allow-scripts"&gt;</code>. An iframe with one of the app's own pages can reach into the page around it, and so has its rights.</li>
+            <li>Hide files. Every page can read every file the app serves, and the pages share <code>localStorage</code>.</li>
+            <li>Stop a page from opening another. <code>/settings.html?do=update</code> must not act on its address without asking the person.</li>
+        </ul>
+        <p>Checked on Linux by <code>tests/permissions</code>; on Windows and macOS the test has yet to be run.</p>
+    </div>
+</section>
+
 <!-- ============================================================ WINDOWS -->
 <section id="windows">
     <h2>More windows</h2>
@@ -1352,6 +1382,10 @@ std::function&lt;void(const std::vector&lt;std::string&gt;&amp; paths)&gt; onOpe
         <div class="entry">
             <pre class="sig"><span class="ret">void</span> serveDirectory(std::string path);</pre>
             <div class="desc"><p>Serves files from a folder (UTF-8 path), read on every request. Checked after the <code>serve()</code> table.</p></div>
+        </div>
+        <div class="entry">
+            <pre class="sig"><span class="ret">void</span> allow(std::string page, std::vector&lt;std::string&gt; names);</pre>
+            <div class="desc"><p>What a page may use: functions, events and sinks (see <a href="#permissions">Permissions</a>). <code>page</code> starts with <code>/</code>; it or a name may end with a <code>*</code>. Throws <code>std::invalid_argument</code> for anything else. From any thread.</p></div>
         </div>
         <div class="entry">
             <pre class="sig"><span class="ret">void</span> navigate(std::string_view path);</pre>
@@ -1958,7 +1992,7 @@ int main(void) {
         <table>
             <thead><tr><th>Area</th><th>Functions (C++ counterpart)</th></tr></thead>
             <tbody>
-                <tr><td>App</td><td><code>uniapi_options_init</code>, <code>uniapi_app_new</code>, <code>uniapi_app_free</code>, <code>uniapi_run</code>, <code>uniapi_quit</code>, <code>uniapi_serve</code>, <code>uniapi_serve_directory</code>, <code>uniapi_navigate</code> (<code>App</code>, <code>AppOptions</code>)</td></tr>
+                <tr><td>App</td><td><code>uniapi_options_init</code>, <code>uniapi_app_new</code>, <code>uniapi_app_free</code>, <code>uniapi_run</code>, <code>uniapi_quit</code>, <code>uniapi_serve</code>, <code>uniapi_serve_directory</code>, <code>uniapi_allow</code>, <code>uniapi_navigate</code> (<code>App</code>, <code>AppOptions</code>)</td></tr>
                 <tr><td>Page calls C</td><td><code>uniapi_expose</code>, <code>uniapi_reply_resolve</code>, <code>uniapi_reply_reject</code> (<code>expose</code>, <code>Reply</code>)</td></tr>
                 <tr><td>C calls the page</td><td><code>uniapi_call</code> (<code>call</code>)</td></tr>
                 <tr><td>Events</td><td><code>uniapi_on</code>, <code>uniapi_emit</code></td></tr>
@@ -1991,6 +2025,7 @@ int main(void) {
             <tbody>
                 <tr class="group"><td colspan="2">JavaScript calls C++</td></tr>
                 <tr><td>No C++ function with that name</td><td>Rejects: <code>there is no C++ function named "x"</code></td></tr>
+                <tr><td>The page may not call it (<a href="#permissions">Permissions</a>)</td><td>Rejects: <code>"/help/a.html" may not call "x"</code></td></tr>
                 <tr><td>Too few arguments for a typed function</td><td>Rejects: <code>expected N argument(s)</code></td></tr>
                 <tr><td>An argument has the wrong type</td><td>Rejects with nlohmann/json's message, e.g. <code>type must be number, but is string</code></td></tr>
                 <tr><td>The C++ function throws</td><td>Rejects with <code>e.what()</code>; <code>unknown C++ exception</code> for non-standard exceptions</td></tr>
@@ -2059,6 +2094,7 @@ int main(void) {
                 <tr><td class="dir">page → app</td><td class="k">put {sink, id, slot, size, meta, uploads?, data?}</td><td>The page filled a sink's slot. Without shared memory <code>data</code> is an upload placeholder for its bytes. C++ refuses a slot that isn't the page's, a size over the slot's, or missing data (it answers <code>free</code> with <code>refused</code>); a put for a replaced sink is dropped</td></tr>
                 <tr><td class="dir">app → page</td><td class="k">free {sink, id, slot, refused?}</td><td>C++ released the slot (or refused what was put in it): the page may fill it again</td></tr>
                 <tr><td class="dir">page → app</td><td class="k">unshared {sink, id}</td><td>That sink's regions never arrived; the page uploads its slots from now on</td></tr>
+                <tr><td class="dir">page → app</td><td class="k">missing {sink}</td><td>The page waits for a sink it wasn't told of; C++ reports it if a rule is why (<a href="#permissions">Permissions</a>)</td></tr>
             </tbody>
         </table>
     </div>

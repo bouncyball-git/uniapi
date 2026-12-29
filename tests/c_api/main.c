@@ -921,6 +921,16 @@ static void checks_before_run(void) {
     list = uniapi_arguments();
     check("uniapi_arguments", list != NULL, "");
     uniapi_free_list(list);
+    {
+        /* Every page here may use everything, by a rule: were its names lost on the way, no call
+         * below would work. */
+        const char* const wrong[] = {"a*b"};
+        const char* const everything[] = {"*"};
+        check("uniapi_allow refuses a page without '/'", !uniapi_allow(app, "index.html", everything, 1), "");
+        check("uniapi_allow refuses a '*' inside a name, saying why",
+              !uniapi_allow(app, "/index.html", wrong, 1) && strstr(uniapi_last_error(), "allow") != NULL, uniapi_last_error());
+        check("uniapi_allow takes a rule", uniapi_allow(app, "/*", everything, 1), uniapi_last_error());
+    }
     check("uniapi_connected is 0 before uniapi_run", uniapi_connected(app) == 0, "");
     {
         uniapi_options defaults;

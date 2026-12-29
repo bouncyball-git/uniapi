@@ -390,7 +390,23 @@ NSString* const kBridgePage =
 NSString* const kBridgeForward =
     @"document.addEventListener('uniapi:post', (event) => {"
      "  if (typeof event.detail === 'string') window.webkit.messageHandlers.uniapi.postMessage(event.detail);"
-     "});";
+     "});"
+     // A new document's own address, before any script of the page ran, as an object (what the
+     // page sends is always text). Once for each document: WebKit injects the scripts again after
+     // document.open(), and the page may have changed its address by then (history.pushState).
+     "if (!globalThis.uniapiDocuments) globalThis.uniapiDocuments = new WeakMap();"
+     "if (!globalThis.uniapiDocuments.has(document)) {"
+     "  const page = { document: location.href };"
+     "  globalThis.uniapiDocuments.set(document, true);"
+     "  window.webkit.messageHandlers.uniapi.postMessage(page);"
+     // Restored from memory (Back): it has lost its connection to C++, and WebKit has no setting
+     // to keep pages out of memory. Loaded again.
+     "  addEventListener('pageshow', (event) => {"
+     "    if (!event.persisted) return;"
+     "    window.webkit.messageHandlers.uniapi.postMessage(page);"
+     "    location.reload();"
+     "  });"
+     "}";
 // Resolves once the page's load event has come and the frame after it has been drawn (two
 // animation frames), as on Linux (AfterPageDrawn there).
 NSString* const kAfterDrawn =
@@ -693,9 +709,15 @@ public:
     void OnFullscreenStarting() { transitioning_ = true; }
     void OnScriptMessage(WKScriptMessage* message) {
         // Only the top frame of pages the app serves itself may talk to it.
-        if (!message.frameInfo.isMainFrame || ![message.body isKindOfClass:[NSString class]]) return;
-        const std::string url = Utf8(view_.URL.absoluteString);
-        if (url.compare(0, origin_.size() + 1, origin_ + "/") != 0) return;
+        if (!message.frameInfo.isMainFrame) return;
+        const auto ours = [&](const std::string& url) { return url.compare(0, origin_.size() + 1, origin_ + "/") == 0; };
+        if ([message.body isKindOfClass:[NSDictionary class]]) {  // kBridgeForward's: a new document
+            NSString* address = ((NSDictionary*)message.body)[@"document"];
+            const std::string document = [address isKindOfClass:[NSString class]] ? Utf8(address) : "";
+            if (events_.onDocument) events_.onDocument(ours(document) ? document.substr(origin_.size()) : "");
+            return;
+        }
+        if (![message.body isKindOfClass:[NSString class]] || !ours(Utf8(view_.URL.absoluteString))) return;
         if (events_.onMessage) events_.onMessage(Utf8(message.body));
     }
     void OnNavigationStarting() {

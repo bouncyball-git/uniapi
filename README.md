@@ -411,7 +411,9 @@ size, on top, placements put back and remembered, for a further window and acros
 main window; the position checks n/a where windows can't be placed), `uniapi_modal_test` (Linux: a modal window keeping clicks from the main window, with clicks made
 inside the app on GTK 3; skipped on GTK 4, which can't make events: `--by-hand` there),
 `uniapi_strict_test --exit` and `--loose --exit` (`strictCalls` refusing an extra argument and
-an unknown field, and the default letting them through) and `uniapi_tray_test --exit` (icons in the real tray, their menus chosen through the platform
+an unknown field, and the default letting them through), `uniapi_permissions_test --exit`
+(`allow()`: what each page may use, and a page that changes its address, rewrites itself or
+comes Back under another's name keeping its own rights) and `uniapi_tray_test --exit` (icons in the real tray, their menus chosen through the platform
 where it can be driven, `remove()` and the App's end taking them away, the C API; it passes
 saying so where the desktop has no tray). Each run opens a window
 (without taking keyboard focus), prints
@@ -588,6 +590,24 @@ works from any thread, so a worker can process a slot and hand it back.
 - `post()`, `notify()`, `Reply` and `onUiThread()` work from anywhere; `co_await
   app.switchToUi()` brings a coroutine back to the UI thread. C: the functions that answer return
   0 or NULL off the UI thread, `uniapi_last_error()` naming them; `uniapi_on_ui_thread`.
+
+### Permissions: which page may call what
+
+Without a rule every page of the app may use everything. After the first `allow()` a page may use
+only what its rule lists, and a page without a rule nothing:
+
+```cpp
+app.allow("/index.html",    {"*"});                          // everything
+app.allow("/settings.html", {"settings.*", "update.*"});
+app.allow("/help/*",        {"search", "update.available"});  // every page in /help/
+```
+
+A name covers what the page sends under it: calls, events and sinks. Of several rules that fit a
+page the most specific counts alone. A refused call is rejected (`"/help/a.html" may not call
+"project.save"`), and each refusal is reported once on stderr. The page is the one really
+loaded, whatever it makes its address say. Scripts within one page aren't kept apart: content
+you don't trust belongs on a page of its own. The rest is in [the guide](doc/api.html). In C:
+`uniapi_allow`.
 
 ### More windows
 
@@ -1277,6 +1297,7 @@ tests/desktop/           desktop test: clipboard, links, drops, one instance, th
 tests/icon/              icon test: what uniapi_icon() writes into a Windows program (cmake -P, run with ctest)
 tests/placement/         placement test: position, size, state, remembered (run with ctest)
 tests/trayicon/          tray test: icons, menus, removal, the C API (run with ctest)
+tests/permissions/       permissions test: App::allow and the ways round it (run with ctest)
 tests/strict/            strict calls test: strictCalls on and off (run with ctest)
 tests/modal/             modal test (Linux): a modal window keeps clicks from the main window
 tray/                    the tray: uniapi_tray, linked by apps that use it (tray.hpp, tray.h)

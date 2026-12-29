@@ -951,6 +951,7 @@
                     await ready;
                     for (;;) {
                         const entry = sinks.get(name);
+                        if (!entry) send({ t: 'missing', sink: name });  // C++ says why, if it may not have it
                         if (entry && entry.free.size) {
                             const index = entry.free.values().next().value;
                             entry.free.delete(index);

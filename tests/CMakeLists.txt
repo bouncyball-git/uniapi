@@ -209,6 +209,17 @@ add_test(NAME strict COMMAND uniapi_strict_test --exit)
 add_test(NAME strict.loose COMMAND uniapi_strict_test --loose --exit)
 set_tests_properties(strict strict.loose PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 
+# The permissions test: App::allow, which page may call what, and the ways round it (a changed
+# address, document.open, Back, other spellings), with shared memory and without.
+add_executable(uniapi_permissions_test permissions/main.cpp)
+set_target_properties(uniapi_permissions_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+target_link_libraries(uniapi_permissions_test PRIVATE uniapi)
+target_compile_features(uniapi_permissions_test PRIVATE cxx_std_20)  # its flow is a coroutine
+uniapi_embed(uniapi_permissions_test permissions_web "${CMAKE_CURRENT_SOURCE_DIR}/permissions/web")
+add_test(NAME permissions.shared-memory COMMAND uniapi_permissions_test --exit)
+add_test(NAME permissions.fetch COMMAND uniapi_permissions_test --no-shared-memory --exit)
+set_tests_properties(permissions.shared-memory permissions.fetch PROPERTIES TIMEOUT 100 RUN_SERIAL TRUE)
+
 # The modal test (Linux): a modal window keeps clicks from the main window. GTK 3: clicks made
 # inside the app (modal/linux.cpp), automatic. GTK 4 can't make events: there ctest counts it as
 # skipped (exit code 3); --by-hand has you click.

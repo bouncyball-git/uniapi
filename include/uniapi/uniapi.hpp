@@ -855,6 +855,22 @@ public:
     void serve(const AssetTable& assets);    // files compiled in with uniapi_embed()
     void serveDirectory(std::string path);   // or files read from disk, handy while editing
 
+    // --- Permissions: which page may call what ---
+    // Without a rule every page may use everything (as before). After the first allow(), a page
+    // may use only the names its rule lists, and a page without a rule nothing:
+    //   app.allow("/index.html", {"*"});                         // everything
+    //   app.allow("/settings.html", {"settings.*", "update.*"});
+    //   app.allow("/help/*", {"search"});                        // every page in /help/
+    // A name covers what the page sends under it: calls (expose), events (on) and sinks. A `*`
+    // stands at the end only. Of several rules that fit a page the most specific counts alone.
+    // Allowed again, a page's rule is replaced, from its next call on; {} leaves it nothing. A
+    // refused call is rejected, a refused event ignored, a refused sink missing; each is reported
+    // once on stderr. The page is the one really loaded (a changed address, history.pushState,
+    // doesn't count), under its file's exact name. Scripts
+    // within one page aren't kept apart: content you don't trust belongs on a page of its own.
+    // Throws std::invalid_argument for a page not starting with '/' or a '*' elsewhere.
+    void allow(std::string page, std::vector<std::string> names);
+
     // --- Further windows ---
     // Opens a window with its own page (navigate() it), connected to C++ as the main window's:
     // expose, on, call, emit, streams and its own onConnect. Before run(), it opens with the

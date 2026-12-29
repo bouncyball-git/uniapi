@@ -52,6 +52,11 @@ struct BackendEvents {
     // the response data later from another thread.
     std::function<void(Request& request, Response& response)> onRequest;
     std::function<void()> onNavigationStarting;
+    // A new document is in the window's top frame, before any of its scripts ran and before any
+    // message of its: its path as in Request::path, "" for one that isn't the app's (about:blank,
+    // a blob:). Never for an address the page changed itself (history.pushState, #...), nor what
+    // such an address says: permissions (App::allow) go by it.
+    std::function<void(const std::string& path)> onDocument;
     // The user asks the window to close: false keeps it open. Not for Close/Quit or the app
     // ending, nor a logout or shutdown.
     std::function<bool(CloseReason reason)> onCloseRequested;

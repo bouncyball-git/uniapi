@@ -289,6 +289,10 @@ void SendRegion(WebKitWebView* view, SharedRegion& region, const std::string& in
 // world), which dispatches a DOM event on its own document; a script in the handler's world,
 // also in the top frame only, forwards it. An iframe from another origin can't touch the top
 // document, so it has no way in. uniapi.js uses __uniapiPost.
+// The forwarding script also tells a new document's own address, before any script of the page
+// ran, as an object (what the page sends is always text). Once for each document: WebKit injects
+// the scripts again after document.open(), and the page may have changed its address by then
+// (history.pushState). The page can't reach this world, so not the WeakMap either.
 void AddBridge(WebKitUserContentManager* manager) {
     static const char kPage[] =
         "window.__uniapiPost = (text) => "
@@ -296,7 +300,12 @@ void AddBridge(WebKitUserContentManager* manager) {
     static const char kForward[] =
         "document.addEventListener('uniapi:post', (event) => {"
         "  if (typeof event.detail === 'string') window.webkit.messageHandlers.uniapi.postMessage(event.detail);"
-        "});";
+        "});"
+        "if (!globalThis.uniapiDocuments) globalThis.uniapiDocuments = new WeakMap();"
+        "if (!globalThis.uniapiDocuments.has(document)) {"
+        "  globalThis.uniapiDocuments.set(document, true);"
+        "  window.webkit.messageHandlers.uniapi.postMessage({ document: location.href });"
+        "}";
     WebKitUserScript* page = webkit_user_script_new(kPage, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
                                                     WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
     WebKitUserScript* forward =
@@ -310,8 +319,18 @@ void AddBridge(WebKitUserContentManager* manager) {
 
 // A message from the view's page, for the core. Only pages the app serves itself may talk to it.
 void DeliverScriptMessage(WebKitWebView* view, const std::string& origin, const BackendEvents& events, JSCValue* value) {
-    const char* uri = view ? webkit_web_view_get_uri(view) : nullptr;
     const std::string prefix = origin + "/";
+    if (jsc_value_is_object(value)) {  // the forwarding script's: a new document (see AddBridge)
+        JSCValue* address = jsc_value_object_get_property(value, "document");
+        char* text = jsc_value_to_string(address);
+        const std::string document(text ? text : "");
+        g_free(text);
+        g_object_unref(address);
+        const bool ours = document.compare(0, prefix.size(), prefix) == 0;
+        if (events.onDocument) events.onDocument(ours ? document.substr(origin.size()) : "");
+        return;
+    }
+    const char* uri = view ? webkit_web_view_get_uri(view) : nullptr;
     if (!uri || std::strncmp(uri, prefix.c_str(), prefix.size()) != 0) return;
     if (!jsc_value_is_string(value)) return;
     char* text = jsc_value_to_string(value);
@@ -379,6 +398,12 @@ void AnswerSchemeRequest(WebKitURISchemeRequest* request, const std::string& ori
 }
 
 class LinuxWindow;
+
+// No page kept in memory for Back: one restored from there has lost its connection to C++ (its
+// scripts don't run again), and could come back under an address it made up. It is loaded again.
+void NoPageCache(WebKitWebView* view) {
+    webkit_settings_set_enable_page_cache(webkit_web_view_get_settings(view), FALSE);
+}
 
 // AppOptions::devTools on a new web view: "Inspect Element" in its menu, and the Web Inspector
 // always in a window of its own. WebKit opens it docked in the page's window (taking the page's
@@ -1862,6 +1887,7 @@ public:
         if (ownContext) g_object_unref(context);  // the view keeps it
 #endif
         webview_ = WEBKIT_WEB_VIEW(view);
+        NoPageCache(webview_);
         if (options_.devTools) AllowDevTools(webview_);
         if (!options_.contextMenu) LimitContextMenu(webview_);
         ApplyBackground(GTK_WIDGET(window_), webview_, ColorValue(options_.backgroundColor));
@@ -3006,6 +3032,7 @@ public:
 
         GtkWidget* view = backend_.NewView();
         webview_ = WEBKIT_WEB_VIEW(view);
+        NoPageCache(webview_);
         if (backend_.DevTools()) AllowDevTools(webview_);
         if (!backend_.ContextMenu()) LimitContextMenu(webview_);
         ApplyBackground(GTK_WIDGET(window_), webview_, ColorValue(options_.backgroundColor));

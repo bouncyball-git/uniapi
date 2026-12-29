@@ -277,6 +277,15 @@ void uniapi_navigate(uniapi_app* app, const char* path) {
     GuardVoid([&] { app->app.navigate(Str(path)); });
 }
 
+int uniapi_allow(uniapi_app* app, const char* page, const char* const* names, size_t count) {
+    return Guard(0, [&] {
+        std::vector<std::string> list;
+        for (size_t i = 0; names && i < count; ++i) list.push_back(Str(names[i]));
+        app->app.allow(Str(page), std::move(list));
+        return 1;
+    });
+}
+
 // --- JavaScript calls C -------------------------------------------------------------------------
 
 namespace {

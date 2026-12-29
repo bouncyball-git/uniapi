@@ -246,6 +246,9 @@ constexpr wchar_t kDropScript[] =
 // last --disable-features, so the feature joins one the app gave rather than adding another.
 std::string BrowserArguments(const AppOptions& options) {
     std::string arguments = options.browserArguments;
+    // A page restored from memory (Back) has lost its connection, and could come back under an
+    // address it made up (App::allow): it is loaded again instead.
+    arguments += arguments.empty() ? "--disable-back-forward-cache" : " --disable-back-forward-cache";
     if (options.deferTasksAfterInput) return arguments;
     const std::string feature = "DeferRendererTasksAfterInput";
     const std::string key = "--disable-features=";
@@ -1755,6 +1758,21 @@ HRESULT WebWindow::OnControllerCreated(HRESULT result, ICoreWebView2Controller* 
                     return S_OK;
                 }
                 if (events_.onNavigationStarting) events_.onNavigationStarting();
+                return S_OK;
+            }).Get(),
+        &token);
+
+    // A new document, before anything of it ran. Not raised when the page changes its address
+    // itself (history.pushState, #...).
+    webview_->add_ContentLoading(
+        Callback<ICoreWebView2ContentLoadingEventHandler>(
+            [this, originUtf8](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs*) -> HRESULT {
+                LPWSTR source = nullptr;
+                std::string uri;
+                if (SUCCEEDED(webview_->get_Source(&source)) && source) uri = Utf8(source);
+                CoTaskMemFree(source);
+                const bool ours = uri.compare(0, originUtf8.size() + 1, originUtf8 + "/") == 0;
+                if (events_.onDocument) events_.onDocument(ours ? uri.substr(originUtf8.size()) : "");
                 return S_OK;
             }).Get(),
         &token);

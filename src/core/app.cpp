@@ -16,6 +16,8 @@
 //                 release {stream, id, slot}       the page is done with a slot
 //                 unshared {stream, id} | {sink, id}  a later stream's or sink's regions never
 //                                        came; it fetches (a stream) or uploads (a sink)
+//                 missing {sink}         it waits for a sink it wasn't told of: said on stderr if a rule
+//                                        (App::allow) is why
 //                 unshared {transfers: true}   a handout never came: binary values are
 //                                        uploaded and downloaded from now on
 //                 put {sink, id, slot, size, meta, uploads?, data?}   the page filled a sink's
@@ -120,6 +122,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -859,6 +862,16 @@ struct Window::Impl : std::enable_shared_from_this<Window::Impl> {
     bool TakeUploads(json& value, std::vector<uint64_t>& tokens, int depth = 0);
     void StartPage(const std::string& name);
     void EndPage();
+    // Permissions (App::allow): the document in the window, as the platform reported it, and the
+    // file it stands for ("/help/a.html"; "": none it can be told by), found when first needed.
+    std::string document;
+    std::optional<std::string> documentFile;
+    void OnDocument(const std::string& path);
+    const std::string& DocumentFile();
+    const std::vector<std::string>* PageRule();  // the names its page may use; none: no rule fits it
+    bool Allowed(std::string_view name);  // the page may use this name
+    bool May(std::string_view name);      // ...which it asked for: a refusal is reported
+    std::string Refusal(std::string_view name);
     void ShareStream(Stream::Impl& stream);
     void Announce(Stream::Impl& stream);  // a stream new to its connected page
     void ShareSink(Sink::Impl& sink);
@@ -868,6 +881,11 @@ struct Window::Impl : std::enable_shared_from_this<Window::Impl> {
             if (sink->name() == name) return sink->internal();
         }
         return nullptr;
+    }
+    // ...for a message of the page's: none where it may not use it.
+    Sink::Impl* PageSink(std::string_view name) {
+        Sink::Impl* sink = FindSink(name);
+        return sink && May(name) ? sink : nullptr;
     }
     // Every stream its page receives: its own and other windows' (a copy: the loops change them).
     std::vector<Stream::Impl*> PageStreams() const {
@@ -896,6 +914,9 @@ struct App::Impl {
 
     const AssetTable* assets = nullptr;
     std::string assetDirectory;
+    // App::allow's rules by page ("/help/a.html", "/help/*"); empty: every page may use everything.
+    std::map<std::string, std::vector<std::string>, std::less<>> allowed;
+    std::set<std::string> refusals;  // reported already
     uint64_t nextStreamId = 1;
     uint64_t nextSession = 1;   // page connections, across every window
     Window::Impl* main = nullptr;
@@ -2133,6 +2154,22 @@ void App::serveDirectory(std::string path) {
     app_->assetDirectory = std::move(path);
 }
 
+void App::allow(std::string page, std::vector<std::string> names) {
+    auto fits = [](const std::string& pattern) {  // a '*' at the end only
+        const size_t star = pattern.find('*');
+        return !pattern.empty() && (star == std::string::npos || star == pattern.size() - 1);
+    };
+    if (page.empty() || page[0] != '/' || !fits(page)) {
+        throw std::invalid_argument("allow: a page is \"/name.html\", or ends with a \"*\" (\"/help/*\"), not \"" + page + "\"");
+    }
+    for (const std::string& name : names) {
+        if (!fits(name)) throw std::invalid_argument("allow: a name has a \"*\" only at its end, not \"" + name + "\"");
+    }
+    if (page.back() == '/') page += "index.html";
+    if (Elsewhere(app_, &App::allow, page, names)) return;
+    app_->allowed[std::move(page)] = std::move(names);
+}
+
 Window& App::openWindow(WindowOptions options) {
     Impl& program = *app_;
     UiOnly(&program, "App::openWindow");
@@ -2289,6 +2326,7 @@ detail::BackendEvents Window::Impl::Events() {
         RunGuarded("serving a request", [&] { self->OnRequest(request, response); });
     };
     backendEvents.onNavigationStarting = [self] { self->EndPage(); };
+    backendEvents.onDocument = [self](const std::string& path) { self->OnDocument(path); };
     backendEvents.onCloseRequested = [self](CloseReason reason) { return self->OnCloseRequested(reason); };
     backendEvents.onExternalNavigation = [self](const std::string& url) { self->OnExternalNavigation(url); };
     backendEvents.onFileDrop = [self](const std::vector<std::string>& paths, int x, int y) {
@@ -2450,7 +2488,7 @@ void Window::Impl::ShareStream(Stream::Impl& stream) {
 }
 
 void Window::Impl::ShareSink(Sink::Impl& sink) {
-    if (!sink.SharedWithPage() || !window) return;
+    if (!sink.SharedWithPage() || !window || !Allowed(sink.name)) return;
     for (int i = 0; i < sink.slotCount; ++i) {
         window->ShareRegion(*sink.slots[size_t(i)].region,
                             Dump({{"sink", sink.name}, {"id", sink.id}, {"slot", i}}), true);
@@ -2458,6 +2496,7 @@ void Window::Impl::ShareSink(Sink::Impl& sink) {
 }
 
 void Window::Impl::AnnounceSink(Sink::Impl& sink) {
+    if (!Allowed(sink.name)) return;
     sink.pageUploads = !pageShared;  // this page gave up on regions (or never had them)
     Send({{"t", "sink"}, {"sink", sink.Info()}});
     ShareSink(sink);
@@ -2495,6 +2534,7 @@ void Window::Impl::StartPage(const std::string& name) {
     json sinkInfos = json::array();
     for (auto& sink : sinks) {
         sink->internal()->pageUploads = !useShared;
+        if (!Allowed(sink->name())) continue;
         sinkInfos.push_back(sink->internal()->Info());
     }
     Send({{"t", "welcome"}, {"sharedMemory", useShared}, {"streams", infos}, {"sinks", sinkInfos},
@@ -2526,6 +2566,114 @@ void Window::Impl::EndPage() {
         auto disconnected = owner->onDisconnect;
         RunGuarded("onDisconnect", [&] { disconnected(previous); });
     }
+}
+
+// ----------------------------------------------------------------------------------------
+// Permissions (App::allow)
+
+void Window::Impl::OnDocument(const std::string& path) {
+    EndPage();  // the page before may have connected again since the navigation started
+    document = path;
+    documentFile.reset();
+}
+
+namespace {
+
+// Whether the folder holds a file under exactly this name. A disk finds one under other names too
+// (another case, "a//b", Windows' short names, "a.html."), which must not get around a rule.
+bool ExactOnDisk(const std::string& folder, const std::string& relative) {
+    std::filesystem::path at = std::filesystem::u8path(folder);
+    for (size_t start = 0; start <= relative.size();) {
+        const size_t end = std::min(relative.find('/', start), relative.size());
+        if (end == start) return false;
+        const std::filesystem::path name = std::filesystem::u8path(relative.substr(start, end - start));
+        bool found = false;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(at, error), last; !error && it != last; it.increment(error)) {
+            if (it->path().filename().native() == name.native()) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+        at /= name;
+        start = end + 1;
+    }
+    std::error_code error;
+    return std::filesystem::is_regular_file(at, error);
+}
+
+// Whether `text` is what the pattern says ("a.html", or "a*": anything starting with "a").
+bool Fits(std::string_view pattern, std::string_view text) {
+    if (pattern.empty() || pattern.back() != '*') return pattern == text;
+    pattern.remove_suffix(1);
+    return text.substr(0, pattern.size()) == pattern;
+}
+
+}  // namespace
+
+const std::string& Window::Impl::DocumentFile() {
+    if (documentFile) return *documentFile;
+    documentFile.emplace();
+    std::string clean;
+    if (!PercentDecode(document.substr(0, document.find_first_of("?#")), clean) || clean.empty() || clean[0] != '/') {
+        return *documentFile;
+    }
+    if (clean.back() == '/') clean += "index.html";  // as OnRequest serves it
+    const std::string relative = clean.substr(1);
+    const bool library = clean.rfind(kLibraryPrefix, 0) == 0;
+    if (library ? FindLibraryAsset(std::string_view(clean).substr(kLibraryPrefix.size())) != nullptr
+                : FindAsset(app->assets, relative) != nullptr ||
+                      (!app->assetDirectory.empty() && relative.find("..") == std::string::npos &&
+                       ExactOnDisk(app->assetDirectory, relative))) {
+        documentFile = clean;
+    }
+    return *documentFile;
+}
+
+const std::vector<std::string>* Window::Impl::PageRule() {
+    const std::string& file = DocumentFile();
+    if (file.empty()) return nullptr;
+    const auto own = app->allowed.find(file);
+    if (own != app->allowed.end()) return &own->second;
+    const std::vector<std::string>* names = nullptr;
+    size_t longest = 0;
+    for (const auto& [page, list] : app->allowed) {
+        if (page.back() == '*' && page.size() > longest && Fits(page, file)) {
+            longest = page.size();
+            names = &list;
+        }
+    }
+    return names;
+}
+
+bool Window::Impl::Allowed(std::string_view name) {
+    if (app->allowed.empty()) return true;
+    const std::vector<std::string>* names = PageRule();
+    return names && std::any_of(names->begin(), names->end(), [&](const std::string& n) { return Fits(n, name); });
+}
+
+bool Window::Impl::May(std::string_view name) {
+    if (Allowed(name)) return true;
+    constexpr size_t kReported = 100;  // a page asking for ever new names doesn't fill stderr
+    if (app->refusals.size() < kReported) {
+        std::string what = Refusal(name);
+        if (DocumentFile().empty()) {
+            what += " (its address isn't a file's exact name: " + Dump(document.substr(0, 200)) + ")";
+        } else if (!PageRule()) {
+            what += " (no rule for this page)";
+        }
+        if (app->refusals.insert(what).second) {
+            std::fprintf(stderr, "uniapi: %s; see App::allow\n", what.c_str());
+            if (app->refusals.size() == kReported) std::fprintf(stderr, "uniapi: further refusals aren't reported\n");
+        }
+    }
+    return false;
+}
+
+std::string Window::Impl::Refusal(std::string_view name) {
+    const std::string& file = DocumentFile();
+    return (file.empty() ? std::string("this page") : Dump(file)) + " may not call " + Dump(std::string(name.substr(0, 200)));
 }
 
 // App::sender() while a page's call or event is handled (nested: a handler that runs a nested
@@ -2600,25 +2748,27 @@ void Window::Impl::Dispatch(const std::string& text) {
         UploadedBytes bytes;  // valid while the handler runs
         if (message.value("uploads", false) && !TakeUploads(data, bytes.tokens)) return;
         if (message.value("regions", false) && !TakeRegions(data, bytes.tokens)) return;
-        if (!found) return;
+        if (!May(message.value("name", "")) || !found) return;
         auto handler = *found;
         SenderScope scope(*app, owner);
         if (handler) handler(data);
     } else if (type == "put") {
-        Sink::Impl* sink = FindSink(message.value("sink", ""));
+        Sink::Impl* sink = PageSink(message.value("sink", ""));
         if (!sink || message.value("id", uint64_t(0)) != sink->id) {  // replaced since: dropped
             uploads.erase(message.value("data", json()).is_object()
                               ? message["data"].value(kUploadKey, uint64_t(0)) : 0);
             return;
         }
         sink->Put(message);
+    } else if (type == "missing") {  // waiting for a sink it wasn't told of: said if a rule is why
+        May(message.value("sink", ""));
     } else if (type == "unshared" && message.contains("transfers")) {
         // A handout never arrived: binary values are uploaded and downloaded from now on.
         pageTransfers = false;
     } else if (type == "unshared" && message.contains("sink")) {
         // A sink created or replaced after connecting whose regions never arrived; the page
         // uploads its slots from now on.
-        Sink::Impl* sink = FindSink(message.value("sink", ""));
+        Sink::Impl* sink = PageSink(message.value("sink", ""));
         if (sink && message.value("id", uint64_t(0)) == sink->id) sink->pageUploads = true;
     } else if (type == "unshared") {
         // A stream created or replaced after connecting whose regions never arrived; the page
@@ -2649,6 +2799,10 @@ void Window::Impl::HandleCall(const json& message) {
     if ((message.value("uploads", false) && !TakeUploads(args, state->bytes.tokens)) ||
         (message.value("regions", false) && !TakeRegions(args, state->bytes.tokens))) {
         reply.reject("binary data for this call didn't arrive");
+        return;
+    }
+    if (!May(name)) {  // said the same way whether or not there is such a function
+        reply.reject(Refusal(name));
         return;
     }
     const Handler* found = FindFunction(name);

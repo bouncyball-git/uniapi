@@ -158,6 +158,14 @@ void uniapi_serve(uniapi_app* app, const uniapi_assets* assets);
 void uniapi_serve_directory(uniapi_app* app, const char* path);
 void uniapi_navigate(uniapi_app* app, const char* path); /* e.g. "/index.html" */
 
+/* Permissions: which page may call what. Without a rule every page may use everything. After the
+ * first uniapi_allow, a page may use only the `count` names of its rule (functions, events and
+ * sinks), and a page without a rule nothing. A '*' at the end of a page ("/help/" and a star) or of
+ * a name stands for anything; the most specific page counts alone. A page's rule is replaced when
+ * given again; count 0 leaves it nothing. 0 if refused (a page not starting with '/', a '*'
+ * elsewhere: uniapi_last_error). */
+int uniapi_allow(uniapi_app* app, const char* page, const char* const* names, size_t count);
+
 /* --- JavaScript calls C ---------------------------------------------------------------------- */
 
 /* args_json is the array of arguments; it is valid only while the handler runs (copy what you
