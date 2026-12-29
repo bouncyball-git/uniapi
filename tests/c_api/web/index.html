@@ -97,8 +97,8 @@ app.expose({
         };
     },
     // A file C wrote next to the program, served with uniapi_serve_directory.
-    async diskText() {
-        const response = await fetch('/c_api_disk.txt');
+    async diskText(name) {
+        const response = await fetch(`/${name}`);
         return response.ok ? response.text() : `HTTP ${response.status}`;
     },
     // The page's size once it is width × height, or after 3 s.

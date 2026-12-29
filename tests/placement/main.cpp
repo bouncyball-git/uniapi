@@ -5,7 +5,8 @@
 // The placement test: where a window is and how. Its size read back; moved (setPosition, read
 // back with position) and centred; minimised and restored; maximised, its normal size kept, and
 // restored to it; kept on top; onPlacementChanged told of each; a placement put back with
-// setPlacement, and one off every screen landing centred instead; a window's placement
+// setPlacement, and one off every screen landing centred instead; on Linux a setSize made while
+// the window is being restored taking effect (GTK drops it by itself); a window's placement
 // remembered between openings (rememberPlacement). Where the platform can't place windows
 // (Linux: Wayland, GTK 4), the checks that need a position say so and are left out. Exits with 0
 // when every check passes.
@@ -357,6 +358,25 @@ int main() {
         const bool parsed = app.setPlacement(kept);
         const bool putBack = co_await WaitFor(app, [&] { return app.placement() == kept; });
         checks.Check("setPlacement puts back what placement kept", parsed && putBack, kept + " -> " + app.placement());
+#ifdef __linux__
+        // Between the desktop's word that the window is restored and the layout that follows.
+        app.maximize();
+        co_await WaitFor(app, [&] { return app.maximized(); });
+        co_await app.sleep(150ms);  // laid out
+        bool resizedThen = false;
+        app.onPlacementChanged = [&] {
+            ++changes;
+            if (resizedThen || app.maximized()) return;
+            resizedThen = true;
+            app.setSize(540, 380);
+        };
+        app.restore();
+        const bool took = co_await WaitFor(app, [&] {
+            return resizedThen && Near(app.size().width, 540) && Near(app.size().height, 380);
+        }, 3s);
+        checks.Check("setSize while the window is being restored takes effect", took, Text(app.size()));
+        app.onPlacementChanged = [&] { ++changes; };
+#endif
         checks.Check("setPlacement refuses text placement didn't make", !app.setPlacement("{\"x\":1}") && !app.setPlacement("not json"));
 
         if (canPlace) {

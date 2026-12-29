@@ -25,6 +25,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#define process_id _getpid
+#else
+#include <unistd.h>
+#define process_id getpid
+#endif
 
 UNIAPI_C_ASSETS(c_api_web);
 
@@ -564,6 +571,9 @@ static void on_dom_edits(void* user, int ok, const char* value, const uniapi_byt
     next();
 }
 
+/* The file's name: each running copy of the test has its own. */
+static void disk_file_name(char* name, size_t size) { snprintf(name, size, "c_api_disk_%ld.txt", (long)process_id()); }
+
 static void on_disk_text(void* user, int ok, const char* value, const uniapi_bytes* bytes) {
     (void)user;
     (void)bytes;
@@ -679,10 +689,14 @@ static void next(void) {
         begin_step("A sink: the page to C");
         uniapi_call(app, "sinkFill", "[\"c-sink\", 3, 40, [200, 256, 17]]", on_sink_filled, NULL);
         break;
-    case 10:
+    case 10: {
+        char name[64], args[80];
+        disk_file_name(name, sizeof name);
+        snprintf(args, sizeof args, "[\"%s\"]", name);
         begin_step("Files and window");
-        uniapi_call(app, "diskText", NULL, on_disk_text, NULL);
+        uniapi_call(app, "diskText", args, on_disk_text, NULL);
         break;
+    }
     case 11: {
         char args[64];
         uniapi_set_size(app, TEST_WIDTH, TEST_HEIGHT);
@@ -864,9 +878,11 @@ static void serve_from_disk(void) {
         return;
     }
     *folder_end = '\0';
-    disk_file = (char*)malloc(strlen(path) + 32);
+    disk_file = (char*)malloc(strlen(path) + 66);
     if (disk_file) {
-        sprintf(disk_file, "%s/c_api_disk.txt", path);
+        char name[64];
+        disk_file_name(name, sizeof name);
+        sprintf(disk_file, "%s/%s", path, name);
         file = fopen(disk_file, "wb");
         if (file) {
             fputs("from disk", file);

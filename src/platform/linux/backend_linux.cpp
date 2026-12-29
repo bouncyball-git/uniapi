@@ -1224,9 +1224,10 @@ private:
     GtkWindow* held_ = nullptr;             // the main window, held for a modal one
     GtkEventController* holder_ = nullptr;  // what holds it
 };
+#endif
 
 // --- The size asked for ---
-// GTK 4 drops a size asked for between the desktop's word on the window's size (as it appears, or
+// GTK drops a size asked for between the desktop's word on the window's size (as it appears, or
 // is restored) and the layout that follows, which takes the desktop's. So setSize looks a moment
 // later whether the size took, and asks again if not.
 class GtkSizeCheck {
@@ -1240,7 +1241,7 @@ public:
         width_ = width;
         height_ = height;
         tries_ = kTries;
-        gtk_window_set_default_size(window_, width_, height_);  // GTK 4 resizes a shown window to it
+        Resize();
         timer_ = g_timeout_add(kCheckMs, +[](gpointer self) -> gboolean {
             return static_cast<GtkSizeCheck*>(self)->Check();
         }, this);
@@ -1257,12 +1258,29 @@ private:
     static constexpr guint kCheckMs = 80;
     static constexpr int kTries = 5;
 
+    void Resize() {
+#ifdef UNIAPI_GTK4
+        gtk_window_set_default_size(window_, width_, height_);  // GTK 4 resizes a shown window to it
+#else
+        gtk_window_resize(window_, width_, height_);
+#endif
+    }
+
     gboolean Check() {
         GtkWidget* widget = GTK_WIDGET(window_);
         bool took = false;
-        if (gtk_widget_get_mapped(widget) && !gtk_window_is_fullscreen(window_) && !gtk_window_is_maximized(window_)) {
-            took = gtk_widget_get_width(widget) == width_ && gtk_widget_get_height(widget) == height_;
-            if (!took) gtk_window_set_default_size(window_, width_, height_);
+#ifdef UNIAPI_GTK4
+        const bool fullscreen = gtk_window_is_fullscreen(window_);
+        const int width = gtk_widget_get_width(widget), height = gtk_widget_get_height(widget);
+#else
+        GdkWindow* surface = gtk_widget_get_window(widget);
+        const bool fullscreen = surface && (gdk_window_get_state(surface) & GDK_WINDOW_STATE_FULLSCREEN);
+        int width = 0, height = 0;
+        gtk_window_get_size(window_, &width, &height);
+#endif
+        if (gtk_widget_get_mapped(widget) && !fullscreen && !gtk_window_is_maximized(window_)) {
+            took = width == width_ && height == height_;
+            if (!took) Resize();
         }
         if (!took && --tries_ > 0) return G_SOURCE_CONTINUE;
         timer_ = 0;
@@ -1274,7 +1292,6 @@ private:
     int width_ = 0, height_ = 0, tries_ = 0;
     guint timer_ = 0;
 };
-#endif
 
 // --- The underlay ---
 // The program's own widget under the page (Window::setUnderlay): a GtkGLArea, say. The first time
@@ -2003,12 +2020,10 @@ public:
         options_.height = height;
         if (!window_ || fullscreen_) return;  // before Run(): the window opens at this size
         if (gtk_window_is_maximized(window_)) gtk_window_unmaximize(window_);
-#ifdef UNIAPI_GTK4
-        sizeCheck_.Ask(window_, width, height);
-#else
+#ifndef UNIAPI_GTK4
         ApplyHints();
-        gtk_window_resize(window_, width, height);
 #endif
+        sizeCheck_.Ask(window_, width, height);
     }
 
     // keepAspectRatio and the maximum size (ApplyGeometryHints); large: about to be maximised or
@@ -2827,8 +2842,8 @@ private:
         if (events_.onClosed) events_.onClosed();  // its placement read while the window is there
 #ifdef UNIAPI_GTK4
         offstage_.Leave(false);  // closed before it appeared; the view is gone already
-        sizeCheck_.Stop();
 #endif
+        sizeCheck_.Stop();
         placement_.Detach();
         underlay_.Detach();
         webview_ = nullptr;
@@ -2871,9 +2886,9 @@ private:
     bool closeAsked_ = false;             // Quit: closing without asking (AskClose)
     GtkPlacement placement_;
 #ifdef UNIAPI_GTK4
-    GtkOffstage offstage_;    // not on screen until its page is drawn
-    GtkSizeCheck sizeCheck_;  // setSize
+    GtkOffstage offstage_;  // not on screen until its page is drawn
 #endif
+    GtkSizeCheck sizeCheck_;  // setSize
     bool drawn_ = false;    // the page has drawn since it was to be shown, or timed out
     bool waiting_ = false;  // to be shown, waiting for that
     GtkUnderlay underlay_;  // Window::setUnderlay
@@ -3105,12 +3120,10 @@ public:
         options_.height = height;
         if (!window_ || fullscreen_) return;
         if (gtk_window_is_maximized(window_)) gtk_window_unmaximize(window_);
-#ifdef UNIAPI_GTK4
-        sizeCheck_.Ask(window_, width, height);
-#else
+#ifndef UNIAPI_GTK4
         ApplyHints();
-        gtk_window_resize(window_, width, height);
 #endif
+        sizeCheck_.Ask(window_, width, height);
     }
 
     void SetFullscreen(bool on) override {
@@ -3388,8 +3401,8 @@ private:
         if (events_.onClosed) events_.onClosed();  // the core destroys this object later (posted)
 #ifdef UNIAPI_GTK4
         offstage_.Leave(false);  // closed before it appeared; the view is gone already
-        sizeCheck_.Stop();
 #endif
+        sizeCheck_.Stop();
         placement_.Detach();
         underlay_.Detach();
         webview_ = nullptr;
@@ -3412,9 +3425,9 @@ private:
     bool closeAsked_ = false;             // Close: closing without asking (AskClose)
     GtkPlacement placement_;
 #ifdef UNIAPI_GTK4
-    GtkOffstage offstage_;    // not on screen until its page is drawn
-    GtkSizeCheck sizeCheck_;  // setSize
+    GtkOffstage offstage_;  // not on screen until its page is drawn
 #endif
+    GtkSizeCheck sizeCheck_;  // setSize
     bool drawn_ = false;    // the page has drawn since it was to be shown, or timed out
     bool waiting_ = false;  // to be shown, waiting for that
     GtkUnderlay underlay_;  // Window::setUnderlay
