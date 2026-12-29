@@ -1300,7 +1300,7 @@ tray.onClick = [&amp;] { app.show(); };</pre>
             <li><strong>Refused</strong>: a wrong signature, size or checksum, another app's release, a version that isn't newer, an address that isn't https (except this machine itself, for tests), an archive with a link or a file that leads elsewhere.</li>
             <li><strong>Taken back</strong>: a version whose page didn't connect in two starts is replaced by the old one at the third, which is started, and hears of that release with <code>failedBefore</code>. An app whose page never calls <code>uniapi.connect()</code> says <code>cameUp()</code> itself.</li>
         </ul>
-        <p>Releases are made with <code>uniapi-release</code>: <code>key</code> makes the key pair once, <code>make</code> writes a zip for each system and the signed <code>update.json</code>, to be put on a web server. Keep the private key secret, and a copy of it safe: without it no installed copy can be updated any more. C: <code>uniapi/updater.h</code>.</p>
+        <p>Releases are made with <code>uniapi-release</code>: <code>key</code> makes the key pair once, <code>make</code> writes a zip for each system and the signed <code>update.json</code>, to be put on a web server. The zip holds the installed files; a macOS app is replaced as a whole, whatever name the person gave the <code>.app</code>: give its folder to the tool (<code>macos-arm64=dist/Mixer.app</code>). Keep the private key secret, and a copy of it safe: without it no installed copy can be updated any more. C: <code>uniapi/updater.h</code>.</p>
     </div>
 <pre>uniapi::updater::Updater updater(app, {"org.example.mixer", "1.3.0",
     "https://example.org/mixer/update.json", {"&lt;your public key&gt;"}});
