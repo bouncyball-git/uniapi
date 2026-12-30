@@ -237,10 +237,7 @@ std::unique_ptr<Fetch> StartFetch(const Post& post, const std::string& url, Fetc
     return std::make_unique<WinHttpFetch>(std::move(download));
 }
 
-bool InstallsHere() {
-    wchar_t value[4];
-    return GetEnvironmentVariableW(L"UNIAPI_UPDATER_TRY", value, 4) == 1 && value[0] == L'1';
-}
+bool InstallsHere() { return true; }  // tests/updater passed here (2026-12-30)
 
 std::string RunningProgram() {
     // The system gives the path the program was started from: whether the file there is still this

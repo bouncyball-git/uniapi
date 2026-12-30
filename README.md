@@ -737,9 +737,9 @@ app.onCloseRequested = [&](uniapi::CloseReason reason) {
 *API guide: [The updater](https://bouncyball-git.github.io/uniapi/doc/api.html#updater)*
 
 The app brings itself up to date: it finds a newer version, downloads it, checks that it comes
-from you, puts it in place of the old one and starts it. On Windows and macOS installing is
-written, but switched off until its tests have passed there: `canInstall()` is false, and `check()`
-still tells of a new version.
+from you, puts it in place of the old one and starts it. On macOS installing is written, but
+switched off until its tests have passed there: `canInstall()` is false, and `check()` still tells
+of a new version.
 
 ```cpp
 #include <uniapi/updater.hpp>                // target_link_libraries(myapp PRIVATE uniapi_updater)

@@ -30,8 +30,8 @@ struct FetchEvents {
 using Post = std::function<void(std::function<void()>)>;  // App::post
 std::unique_ptr<Fetch> StartFetch(const Post& post, const std::string& url, FetchEvents events);
 
-// Whether installing is switched on here. On Windows and macOS only with UNIAPI_UPDATER_TRY=1 in
-// the environment (the test sets it), until tests/updater has passed there.
+// Whether installing is switched on here. On macOS only with UNIAPI_UPDATER_TRY=1 in the
+// environment (the test sets it), until tests/updater has passed there.
 bool InstallsHere();
 
 // The running program's file (UTF-8), by the name it was started from; "" where it can't be told, or

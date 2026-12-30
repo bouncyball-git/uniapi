@@ -10,8 +10,8 @@
 //
 //   uniapi_updater_test <uniapi-release> [<the extension's folder>]     (the folder: Linux)
 //
-// Installing is switched off on Windows and macOS until this test has passed there: it switches
-// it on for its apps (UNIAPI_UPDATER_TRY).
+// Installing is switched off on macOS until this test has passed there: it switches it on for its
+// apps (UNIAPI_UPDATER_TRY; on Windows, where it is on since 2026-12-30, the setting does nothing).
 
 #include "feed.hpp"
 #include "install.hpp"
