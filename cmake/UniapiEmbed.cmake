@@ -13,7 +13,8 @@
 #
 # The embed tool (tools/embed) writes the generated file at build time in one pass:
 # milliseconds per megabyte. .js and .css files are minified with esbuild first, .html, .svg
-# and .json with tdewolff/minify (UNIAPI_EMBED_MINIFY, ON; NO_MINIFY turns it off for one call). With COMPRESS (or
+# and .json with tdewolff/minify, and shaders (.glsl, .vert, .frag, .wgsl) lose their comments
+# and spare whitespace, names staying (UNIAPI_EMBED_MINIFY, ON; NO_MINIFY turns it off for one call). With COMPRESS (or
 # UNIAPI_EMBED_COMPRESS, OFF by default; NO_COMPRESS turns that off for one call) files that
 # shrink by a tenth or more are stored zlib-compressed, for a smaller program file, and
 # inflated each time they are served. With GCC or Clang on Linux the bytes come in through the assembler's .incbin and
@@ -59,6 +60,7 @@ function(uniapi_embed target name directory)
         set(flags "")
         set(minifier "")
         if(UNIAPI_EMBED_MINIFY AND NOT EMBED_NO_MINIFY)
+            list(APPEND flags --minify-shaders)
             if(UNIAPI_ESBUILD_EXECUTABLE)
                 list(APPEND flags --minify "${UNIAPI_ESBUILD_EXECUTABLE}")
                 list(APPEND minifier "${UNIAPI_ESBUILD_EXECUTABLE}")

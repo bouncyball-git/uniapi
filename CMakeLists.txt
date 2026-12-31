@@ -98,7 +98,7 @@ option(UNIAPI_EMBED_INCBIN "uniapi_embed(): bring the bytes in with the assemble
 # Minifying .js and .css before embedding: esbuild, a single native program, pinned and fetched
 # for the machine that builds (npm's package of it; the hashes are npm's own). UNIAPI_ESBUILD
 # names another one instead.
-option(UNIAPI_EMBED_MINIFY "uniapi_embed(): minify .js and .css files with esbuild (the engine parses less, less is stored)" ON)
+option(UNIAPI_EMBED_MINIFY "uniapi_embed(): minify .js and .css files with esbuild, .html, .svg and .json with tdewolff/minify, and shaders (the engine parses less, less is stored)" ON)
 set(UNIAPI_ESBUILD "" CACHE FILEPATH "esbuild to minify with (empty: the pinned 0.24.0, fetched)")
 set(UNIAPI_ESBUILD_EXECUTABLE "" CACHE INTERNAL "")
 if(UNIAPI_EMBED_MINIFY)

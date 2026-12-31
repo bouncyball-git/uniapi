@@ -5,7 +5,8 @@
 # The embed test: what uniapi_embed()'s BUNDLE and KEEP do, checked by running the embed tool on
 # tests/embed/web (cmake -P; no window): the entries are bundled with what they import, the
 # files that went into a bundle are not embedded by themselves, the rest is, and without
-# --minify the bundles stay readable.
+# --minify the bundles stay readable. And shaders: tests/embed/shaders/<name>.min is what <name>
+# becomes (Go's internal/shaders/testdata has the same files); one without a .min stays as it is.
 #
 #   cmake -DTOOL=<uniapi_embed_tool> -DESBUILD=<esbuild> -DWORK=<folder> -P tests/embed/check.cmake
 
@@ -91,6 +92,21 @@ check("--bundle of a file that is not listed is refused" "NOT;result;EQUAL;0")
 execute_process(COMMAND "${TOOL}" embed_test "${web}" "${WORK}/web.list" "${WORK}/no.cpp" --esbuild "${ESBUILD}" --bundle index.html
                 RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
 check("--bundle of a page is refused" "NOT;result;EQUAL;0")
+
+# Shaders, to the byte.
+set(shaders "${CMAKE_CURRENT_LIST_DIR}/shaders")
+set(names compute.wgsl old.vert part.glsl picture.frag placeholder.glsl)
+string(REPLACE ";" "\n" lines "${names}")
+file(WRITE "${WORK}/shaders.list" "${lines}\n")
+execute_process(COMMAND "${TOOL}" embed_test "${shaders}" "${WORK}/shaders.list" "${WORK}/shaders.cpp" --minify-shaders --keep "old.*"
+                RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+check("the tool runs with --minify-shaders (${result}) ${error}" "result;EQUAL;0")
+foreach(name compute.wgsl part.glsl picture.frag)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${shaders}/${name}.min" "${WORK}/shaders.cpp.min/${name}" RESULT_VARIABLE result)
+    check("${name} is minified, its names and # lines kept" "result;EQUAL;0")
+endforeach()
+check("a shader with a placeholder stays as it is" "NOT;EXISTS;${WORK}/shaders.cpp.min/placeholder.glsl")
+check("a kept shader stays as it is" "NOT;EXISTS;${WORK}/shaders.cpp.min/old.vert")
 
 if(failed GREATER 0)
     message(FATAL_ERROR "${failed} embed check(s) failed")

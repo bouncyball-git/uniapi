@@ -86,7 +86,8 @@ if(uniapi_foreign AND NOT uniapi_host_tool)
     set(uniapi_host_why "")
     uniapi_build_host_tool(uniapi_host_tool uniapi_host_why)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                 "${CMAKE_CURRENT_LIST_DIR}/../tools/embed/embed.cpp" "${CMAKE_CURRENT_LIST_DIR}/../tools/embed/CMakeLists.txt")
+                 "${CMAKE_CURRENT_LIST_DIR}/../tools/embed/embed.cpp" "${CMAKE_CURRENT_LIST_DIR}/../tools/embed/shaders.hpp"
+                 "${CMAKE_CURRENT_LIST_DIR}/../tools/embed/CMakeLists.txt")
     if(NOT uniapi_host_tool)
         message(WARNING "uniapi: no embed tool for this machine: pages are embedded as they are (not minified, not compressed), "
                         "and uniapi_embed()'s BUNDLE is refused. Install a C++ compiler for this machine, or name one with "

@@ -181,7 +181,7 @@ loader linked statically).
 | `UNIAPI_GTK` | `auto` | Linux only: `auto` uses GTK 4 + `webkitgtk-6.0` if installed, GTK 3 + `webkit2gtk-4.1` otherwise; `4` or `3` insists on one. CMake prints which it took. |
 | `UNIAPI_STREAM_EMBED_WEB` | `ON` | Compile uniapi_stream's `web/` folder into the program. `OFF` reads it from the source folder instead, so you can edit HTML/JS and press F5 without rebuilding. |
 | `UNIAPI_PAGESTREAM_EMBED_WEB` | `ON` | The same for uniapi_pagestream. |
-| `UNIAPI_EMBED_MINIFY` | `ON` | `uniapi_embed()` minifies `.js` and `.css` files with esbuild, and `.html`, `.svg` and `.json` with tdewolff/minify (both fetched, pinned) before embedding them; `UNIAPI_ESBUILD` and `UNIAPI_MINIFY` name other copies. |
+| `UNIAPI_EMBED_MINIFY` | `ON` | `uniapi_embed()` minifies `.js` and `.css` files with esbuild, and `.html`, `.svg` and `.json` with tdewolff/minify (both fetched, pinned), and takes the comments and spare whitespace out of shader files, before embedding them; `UNIAPI_ESBUILD` and `UNIAPI_MINIFY` name other copies. |
 | `UNIAPI_EMBED_COMPRESS` | `OFF` | `uniapi_embed()` stores files that shrink by a tenth or more zlib-compressed, for a smaller program file; they are inflated each time they are served. `COMPRESS` does it for one call. |
 | `UNIAPI_EMBED_INCBIN` | `ON` with GCC/Clang on Linux (if a test program using it works), else `OFF` | `uniapi_embed()` brings the bytes in with the assembler's `.incbin` instead of compiling C++ arrays: no compile time for the data. |
 | `UNIAPI_HOST_CC`, `UNIAPI_HOST_CXX`, `UNIAPI_EMBED_TOOL` | empty | Cross-compiling: the compilers for the machine that builds, which the embed tool is built with (empty: found), or a finished `uniapi_embed_tool`. See [Embedding pages](#embedding-pages). |
@@ -269,6 +269,11 @@ changed are embedded again:
   fetches esbuild 0.24.0 and minify 2.24.21 for the machine that builds, each checked against
   its published hash; `UNIAPI_ESBUILD` and `UNIAPI_MINIFY` name other copies. minify has no
   build for Windows on ARM64: there `.html`, `.svg` and `.json` are embedded as written.
+- Shader files, `.glsl`, `.vert` and `.frag` (WebGL) and `.wgsl` (WebGPU), lose their comments and
+  spare whitespace; every name stays, because pages look uniforms up by name, and `#` lines stay
+  lines. One with placeholders (`{{count}}`, `${count}`) stays as it is; so must one whose comments
+  your script replaces (`KEEP`). A shader written inside a script is text to esbuild and keeps its
+  comments: move it to a file of its own, `const source = await (await fetch("blur.frag")).text();`
   `NO_MINIFY` (one call) or `UNIAPI_EMBED_MINIFY=OFF` (all) embeds everything as written, e.g.
   to read it in the browser's developer tools. A syntax error stops the build with the tool's
   message.

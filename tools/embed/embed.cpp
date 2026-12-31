@@ -9,7 +9,7 @@
 //
 //   uniapi_embed_tool <name> <directory> <list> <output.cpp> [--minify <esbuild>]
 //                     [--minify-markup <minify>] [--esbuild <esbuild>] [--bundle <entry>]...
-//                     [--keep <pattern>]... [--compress] [--incbin]
+//                     [--minify-shaders] [--keep <pattern>]... [--compress] [--incbin]
 //
 // <list> names the files under <directory>, one per line. The output defines the AssetTable
 // <name> (uniapi/assets.hpp) and uniapi_assets_<name>() for C.
@@ -18,6 +18,8 @@
 //               parses less, and less is stored. esbuild runs on batches of files, without a shell.
 //   --minify-markup .html/.htm, .svg and .json files are minified with this tdewolff/minify (one
 //               run per file, into the same place); HTML keeps its document and end tags.
+//   --minify-shaders .glsl, .vert, .frag (GLSL) and .wgsl files lose their comments and spare
+//               whitespace (shaders.hpp); names stay.
 //   --bundle    <entry> (a .js, .mjs or .css file of the list) is bundled with esbuild: the entry
 //               and everything it imports become one file, embedded under the entry's path (a
 //               script as an ES module), minified if --minify is given. The listed files that
@@ -32,6 +34,7 @@
 //               files are written next to <output.cpp> for it.
 
 #include "miniz.h"
+#include "shaders.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -255,6 +258,32 @@ bool Minify(const std::string& esbuild, const std::string& directory, const std:
     return flush();
 }
 
+// Minifies the shader files among `paths` into `stage` (shaders.hpp). One it can't be sure of
+// stays as it is. False if a file can't be read or written.
+bool MinifyShaders(const std::string& directory, const std::vector<std::string>& paths, const std::vector<std::string>& keep,
+                   const std::string& stage) {
+    for (const std::string& path : paths) {
+        const bool wgsl = EndsWith(path, ".wgsl");
+        if (!wgsl && !EndsWith(path, ".glsl") && !EndsWith(path, ".vert") && !EndsWith(path, ".frag")) continue;
+        if (Kept(keep, path)) continue;
+        std::vector<unsigned char> bytes;
+        if (!ReadFile(directory + "/" + path, bytes)) {
+            std::fprintf(stderr, "uniapi_embed_tool: can't read %s/%s\n", directory.c_str(), path.c_str());
+            return false;
+        }
+        std::string small;
+        if (!shaders::Minify(std::string(bytes.begin(), bytes.end()), wgsl, small)) continue;
+        const std::string out = stage + "/" + path;
+        std::error_code error;
+        std::filesystem::create_directories(PathOf(out).parent_path(), error);
+        if (!WriteFile(out, small.data(), small.size())) {
+            std::fprintf(stderr, "uniapi_embed_tool: can't write %s\n", out.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 // A path as one text that is the same for the same file, however it was written (".." and "."
 // taken out, made absolute); the files need not exist.
 std::string Canonical(const std::filesystem::path& path) {
@@ -386,7 +415,7 @@ void AppendBytes(std::string& out, const unsigned char* data, size_t size) {
 int main(int argc, char** argv) {
     if (argc < 5) {
         std::fprintf(stderr, "usage: uniapi_embed_tool <name> <directory> <list> <output.cpp> [--minify <esbuild>] "
-                             "[--minify-markup <minify>] [--esbuild <esbuild>] [--bundle <entry>]... [--keep <pattern>]... [--compress] [--incbin]\n");
+                             "[--minify-markup <minify>] [--minify-shaders] [--esbuild <esbuild>] [--bundle <entry>]... [--keep <pattern>]... [--compress] [--incbin]\n");
         return 2;
     }
     const std::string name = argv[1];
@@ -395,6 +424,7 @@ int main(int argc, char** argv) {
     const std::string output = argv[4];
     bool compress = false;
     bool incbin = false;
+    bool minifyShaders = false;
     std::string esbuild;         // minifies .js and .css, if given
     std::string minify;
     std::string bundler;         // the esbuild that bundles, if --minify gave none
@@ -403,6 +433,7 @@ int main(int argc, char** argv) {
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--compress") == 0) compress = true;
         else if (std::strcmp(argv[i], "--incbin") == 0) incbin = true;
+        else if (std::strcmp(argv[i], "--minify-shaders") == 0) minifyShaders = true;
         else if (std::strcmp(argv[i], "--minify") == 0 && i + 1 < argc) esbuild = argv[++i];
         else if (std::strcmp(argv[i], "--minify-markup") == 0 && i + 1 < argc) minify = argv[++i];
         else if (std::strcmp(argv[i], "--esbuild") == 0 && i + 1 < argc) bundler = argv[++i];
@@ -424,7 +455,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Minified copies (.js and .css by esbuild, then .html, .svg and .json by minify), embedded
+    // Minified copies (.js and .css by esbuild, .html, .svg and .json by minify, shaders), embedded
     // instead of the originals. The stage starts empty.
     const std::string stage = output + ".min";
     {
@@ -451,6 +482,7 @@ int main(int argc, char** argv) {
     }
     if (!esbuild.empty() && !Minify(esbuild, directory, paths, bundles, keep, stage)) return 1;
     if (!minify.empty() && !MinifyMarkup(minify, directory, paths, keep, stage)) return 1;
+    if (minifyShaders && !MinifyShaders(directory, paths, keep, stage)) return 1;
 
     std::string top =
         "// Generated by uniapi_embed() from " + directory + ". Do not edit.\n"
@@ -531,7 +563,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("uniapi_embed_tool: %s: %zu files, %zu bytes%s, stored %zu", name.c_str(), paths.size(), total,
-                esbuild.empty() && minify.empty() ? "" : " minified", stored);
+                esbuild.empty() && minify.empty() && !minifyShaders ? "" : " minified", stored);
     if (!bundles.empty()) std::printf(", %zu bundled", bundles.size());
     std::printf("\n");
     return 0;
