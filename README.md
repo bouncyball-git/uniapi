@@ -419,7 +419,8 @@ where it can be driven, `remove()` and the App's end taking them away, the C API
 saying so where the desktop has no tray), `uniapi_updater_files_test` (no window: releases and
 archives to take or refuse, and the swap with the process ended before every change it makes) and
 `uniapi_updater_test` (real apps that update themselves from a server on this machine, also
-to a version that doesn't come up; ctest gives it its arguments; passed on Linux and Windows, not run on macOS yet). Each run opens a window
+to a version that doesn't come up; ctest gives it its arguments; passed on Linux, Windows and
+macOS). Each run opens a window
 (without taking keyboard focus), prints
 every check, and exits with 0 only if all of them pass. The API test (C++20) checks calls in
 both directions, errors, events, binary data both ways (through shared memory: copied once, or
