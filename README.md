@@ -737,9 +737,7 @@ app.onCloseRequested = [&](uniapi::CloseReason reason) {
 *API guide: [The updater](https://bouncyball-git.github.io/uniapi/doc/api.html#updater)*
 
 The app brings itself up to date: it finds a newer version, downloads it, checks that it comes
-from you, puts it in place of the old one and starts it. On macOS installing is written, but
-switched off until its tests have passed there: `canInstall()` is false, and `check()` still tells
-of a new version.
+from you, puts it in place of the old one and starts it. Linux, Windows and macOS.
 
 ```cpp
 #include <uniapi/updater.hpp>                // target_link_libraries(myapp PRIVATE uniapi_updater)
@@ -786,7 +784,10 @@ uniapi-release make --id org.example.mixer --version 1.4.0 --notes notes.txt \
   whose page never calls `uniapi.connect()` says `cameUp()` itself. A program that fails before
   the `Updater` is made can't be helped: update to each release once yourself first.
 - `canInstall()` is false where the program's folder isn't writable or a package manager keeps it
-  (`/usr`, a Flatpak). `check()` still works: tell the person, and open your download page.
+  (`/usr`, a Flatpak), and on macOS while the app runs straight from its download: once it is
+  moved in the Finder it can. `check()` still works: tell the person, and open your download page.
+- macOS: the whole `.app` is replaced, and its signature stays whole. One signed ad hoc is asked
+  again for what the person had allowed it (their folders, the camera) after each update.
 - The release holds the installed files (`bin/mixer`, `lib/mixer/...`), and the app must be
   installed the same way. Files that aren't in it stay, also those a former version brought. The
   desktop entry isn't replaced: it holds the path of the place it was installed to. A macOS app is

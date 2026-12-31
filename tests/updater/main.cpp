@@ -9,9 +9,6 @@
 // line in a file the test reads. Exits with 0 when every check passes.
 //
 //   uniapi_updater_test <uniapi-release> [<the extension's folder>]     (the folder: Linux)
-//
-// Installing is switched off on macOS until this test has passed there: it switches it on for its
-// apps (UNIAPI_UPDATER_TRY; on Windows, where it is on since 2026-12-30, the setting does nothing).
 
 #include "feed.hpp"
 #include "install.hpp"
@@ -724,10 +721,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA data;
     WSAStartup(MAKEWORD(2, 2), &data);
-    SetEnvironmentVariableW(L"UNIAPI_UPDATER_TRY", L"1");
 #else
     signal(SIGPIPE, SIG_IGN);
-    setenv("UNIAPI_UPDATER_TRY", "1", 1);
     unsetenv("UNIAPI_WEBEXT_DIR");  // the installed app's own extension, not the build's
 #endif
     const fs::path scratch = fs::temp_directory_path() / ("uniapi_updater_" + std::to_string(std::random_device()()));

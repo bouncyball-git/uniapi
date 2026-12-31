@@ -29,9 +29,7 @@
 // (std::exit(0)) and start the old version.
 //
 // A part of its own: link uniapi_updater (target_link_libraries(myapp PRIVATE uniapi_updater)).
-// Use it on the UI thread, as the App; its handlers run there too. On macOS installing is switched
-// off until its tests have passed there: canInstall() is false, check() still tells of a new
-// version.
+// Use it on the UI thread, as the App; its handlers run there too.
 
 #include <uniapi/uniapi.hpp>
 

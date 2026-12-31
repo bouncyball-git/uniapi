@@ -12,7 +12,6 @@
 
 #import <Foundation/Foundation.h>
 
-#include <cstdlib>
 #include <filesystem>
 #include <utility>
 
@@ -130,10 +129,7 @@ std::unique_ptr<Fetch> StartFetch(const Post& post, const std::string& url, Fetc
     return std::make_unique<SessionFetch>(session, std::move(download));
 }
 
-bool InstallsHere() {
-    const char* value = std::getenv("UNIAPI_UPDATER_TRY");
-    return value && std::string(value) == "1";
-}
+bool InstallsHere() { return true; }  // tests/updater passed here (2026-12-31)
 
 std::string RunningProgram() {
     // The system gives the path the program was started from: whether the file there is still this
