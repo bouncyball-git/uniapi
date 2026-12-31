@@ -1198,9 +1198,10 @@ public:
         NSSavePanel* panel = [NSSavePanel savePanel];
         panel.title = Ns(options.title);
         if (options.title != "Save") panel.message = Ns(options.title);
-        if (!options.defaultName.empty()) panel.nameFieldStringValue = Ns(options.defaultName);
         NSArray<UTType*>* types = ContentTypes(AllPatterns(options));
         if (types.count) panel.allowedContentTypes = types;
+        // After the types: set before them, a name whose type macOS doesn't know gets its extension twice.
+        if (!options.defaultName.empty()) panel.nameFieldStringValue = Ns(options.defaultName);
         SetDirectory(panel, options.directory);
         // The panel asks before overwriting.
         if ([panel runModal] != NSModalResponseOK || !panel.URL) return std::nullopt;
