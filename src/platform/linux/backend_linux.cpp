@@ -62,6 +62,7 @@
 #include <stdexcept>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace uniapi {
@@ -1623,8 +1624,14 @@ struct FileDrop {
 };
 #endif
 
+// GTK 3: the files of the drag that is over a view (ConnectDesktop).
+struct DraggedFiles {
+    bool over = false;
+    std::vector<std::string> paths;
+};
+
 // The navigation policy and file drops for a window's view. Host: Origin(), Events(), and (GTK 3)
-// a `dropping` flag.
+// `dragged`.
 template <typename Host>
 void ConnectDesktop(WebKitWebView* view, Host* host) {
     g_signal_connect(view, "decide-policy",
@@ -1652,31 +1659,42 @@ void ConnectDesktop(WebKitWebView* view, Host* host) {
                      host);
     gtk_widget_add_controller(GTK_WIDGET(view), GTK_EVENT_CONTROLLER(drop));
 #else
-    // WebKit takes the drop as usual (the page's drop event); its data, when it is files, is read
-    // on the way. drag-drop marks the drop: data asked for while dragging isn't one.
-    g_signal_connect(view, "drag-drop",
+    // WebKit takes the drop as usual (the page's drop event); the files are noted on the way. It asks
+    // for them once, while they are dragged over the view, and takes no drop before it has them: at
+    // the drop they are there already. GTK sends a drag-leave before the drag-drop too.
+    g_signal_connect(view, "drag-motion",
                      G_CALLBACK(+[](GtkWidget*, GdkDragContext*, gint, gint, guint, gpointer self) -> gboolean {
-                         static_cast<Host*>(self)->dropping = true;
+                         DraggedFiles& dragged = static_cast<Host*>(self)->dragged;
+                         if (!dragged.over) dragged.paths.clear();  // a new drag: not the last one's files
+                         dragged.over = true;
                          return FALSE;  // WebKit's handler goes on
                      }),
                      host);
     g_signal_connect(view, "drag-data-received",
-                     G_CALLBACK(+[](GtkWidget*, GdkDragContext*, gint x, gint y, GtkSelectionData* selection, guint,
-                                    guint, gpointer self) {
-                         auto* h = static_cast<Host*>(self);
-                         if (!h->dropping) return;
-                         gchar** uris = gtk_selection_data_get_uris(selection);
-                         if (!uris) return;  // another of the drop's formats: the files may come next
-                         h->dropping = false;
-                         std::vector<std::string> paths;
+                     G_CALLBACK(+[](GtkWidget*, GdkDragContext*, gint, gint, GtkSelectionData* selection, guint, guint,
+                                    gpointer self) {
+                         DraggedFiles& dragged = static_cast<Host*>(self)->dragged;
+                         gchar** uris = dragged.over ? gtk_selection_data_get_uris(selection) : nullptr;
+                         if (!uris) return;  // another of the drag's formats, or too late: the drag has left
+                         dragged.paths.clear();
                          for (gchar** uri = uris; *uri; ++uri) {
                              if (char* path = g_filename_from_uri(*uri, nullptr, nullptr)) {
-                                 paths.emplace_back(path);
+                                 dragged.paths.emplace_back(path);
                                  g_free(path);
                              }
                          }
                          g_strfreev(uris);
-                         ReportDrop(h->Events(), std::move(paths), x, y);
+                     }),
+                     host);
+    g_signal_connect(view, "drag-leave", G_CALLBACK(+[](GtkWidget*, GdkDragContext*, guint, gpointer self) {
+                         static_cast<Host*>(self)->dragged.over = false;
+                     }),
+                     host);
+    g_signal_connect(view, "drag-drop",
+                     G_CALLBACK(+[](GtkWidget*, GdkDragContext*, gint x, gint y, guint, gpointer self) -> gboolean {
+                         auto* h = static_cast<Host*>(self);
+                         ReportDrop(h->Events(), std::exchange(h->dragged.paths, {}), x, y);
+                         return FALSE;  // WebKit's handler goes on
                      }),
                      host);
 #endif
@@ -2696,7 +2714,7 @@ public:
 
     // ConnectDesktop's host.
     const BackendEvents& Events() const { return events_; }
-    bool dropping = false;  // GTK 3: a drop is under way (drag-drop came, its data not yet)
+    DraggedFiles dragged;
 
     // For further windows.
     const std::string& Origin() const { return origin_; }
@@ -3277,7 +3295,7 @@ public:
     // ConnectDesktop's host.
     const std::string& Origin() const { return backend_.Origin(); }
     const BackendEvents& Events() const { return events_; }
-    bool dropping = false;
+    DraggedFiles dragged;
 
     // Its page has drawn after loading (AfterPageDrawn): the window appears.
     void PageDrawn() {
