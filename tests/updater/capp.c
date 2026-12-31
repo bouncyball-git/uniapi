@@ -29,6 +29,11 @@ static void on_progress(void* user, uint64_t done, uint64_t total) {
 }
 static void on_ready(void* user) {
     capp* c = (capp*)user;
+    uniapi_update_release release;
+    if (!uniapi_updater_available(c->updater, &release) || strcmp(release.version, "1.1.0") != 0 ||
+        strcmp(release.notes, "Faster") != 0 || release.size <= 1000 || release.failed_before) {
+        c->log("uniapi_updater_available: not what on_available told of");
+    }
     c->log(c->progress && uniapi_updater_ready(c->updater) ? "ready" : "ready without progress");
     if (!uniapi_updater_restart(c->updater)) c->log(uniapi_last_error());
 }
@@ -61,6 +66,7 @@ void run_capp(uniapi_app* app, const char* version, const char* url, const char*
     }
     if (uniapi_updater_restart(c.updater) || uniapi_updater_install_on_exit(c.updater)) log("restarted without a version");
     if (!uniapi_updater_can_install(c.updater)) log("can't install");
+    if (uniapi_updater_available(c.updater, NULL)) log("a release before any check");
     uniapi_updater_on_available(c.updater, on_available, &c);
     uniapi_updater_on_progress(c.updater, on_progress, &c);
     uniapi_updater_on_ready(c.updater, on_ready, &c);

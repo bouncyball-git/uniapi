@@ -470,6 +470,12 @@ void uniapi_on_disconnect(uniapi_app* app, uniapi_page_handler handler, void* us
 int uniapi_connected(const uniapi_app* app) {
     return Guard(0, [&] { return app->app.connected() ? 1 : 0; });
 }
+char* uniapi_page(const uniapi_app* app) {
+    return Guard<char*>(nullptr, [&] {
+        if (!app) throw std::invalid_argument("uniapi_page: no app");
+        return Dup(app->app.page());
+    });
+}
 int uniapi_shared_memory(const uniapi_app* app) {
     return Guard(0, [&] { return app->app.sharedMemory() ? 1 : 0; });
 }
@@ -878,6 +884,10 @@ char** uniapi_arguments(void) {
     return Guard<char**>(nullptr, [] { return DupList(uniapi::arguments()); });
 }
 
+char* uniapi_command_line(void) {
+    return Guard<char*>(nullptr, [] { return Dup(uniapi::commandLine()); });
+}
+
 void uniapi_alert(const char* title, const char* message) {
     GuardVoid([&] { uniapi::alert(Str(title), Str(message)); });
 }
@@ -947,6 +957,24 @@ uniapi_window* uniapi_main_window(uniapi_app* app) {
     return app ? reinterpret_cast<uniapi_window*>(static_cast<uniapi::Window*>(&app->app)) : nullptr;
 }
 
+int uniapi_windows(const uniapi_app* app, uniapi_window** out, int max) {
+    return Guard(0, [&] {
+        if (!app) throw std::invalid_argument("uniapi_windows: no app");
+        const std::vector<uniapi::Window*> windows = app->app.windows();
+        for (int i = 0; out && i < max && i < int(windows.size()); ++i) {
+            out[i] = reinterpret_cast<uniapi_window*>(windows[size_t(i)]);
+        }
+        return int(windows.size());
+    });
+}
+
+uniapi_window* uniapi_sender(const uniapi_app* app) {
+    return Guard<uniapi_window*>(nullptr, [&] {
+        if (!app) throw std::invalid_argument("uniapi_sender: no app");
+        return reinterpret_cast<uniapi_window*>(app->app.sender());
+    });
+}
+
 void uniapi_window_close(uniapi_window* window) {
     GuardVoid([&] { WindowOf(window).close(); });
 }
@@ -1008,6 +1036,12 @@ void uniapi_window_on_disconnect(uniapi_window* window, uniapi_page_handler hand
 
 int uniapi_window_connected(const uniapi_window* window) {
     return Guard(0, [&] { return window && WindowOf(window)->connected() ? 1 : 0; });
+}
+char* uniapi_window_page(const uniapi_window* window) {
+    return Guard<char*>(nullptr, [&] {
+        if (!window) throw std::invalid_argument("uniapi_window_page: no window");
+        return Dup(WindowOf(window)->page());
+    });
 }
 int uniapi_window_shared_memory(const uniapi_window* window) {
     return Guard(0, [&] { return window && WindowOf(window)->sharedMemory() ? 1 : 0; });

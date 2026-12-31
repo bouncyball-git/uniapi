@@ -31,3 +31,9 @@ bool CanReadPixels();
 
 // The pixel at (x, y), fractions of the page area of the window titled `title`, as on screen.
 Rgb ReadPixel(const std::string& title, double x, double y);
+
+#ifdef __linux__
+// The assertions GTK and GLib have reported since the first MakeSurface ("" if none): a widget
+// used after it was gone, say.
+std::string FailedAssertions();
+#endif

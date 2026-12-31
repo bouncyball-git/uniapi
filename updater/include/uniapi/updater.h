@@ -28,7 +28,7 @@ extern "C" {
 
 typedef struct uniapi_updater uniapi_updater;
 
-/* A newer version there is; valid while the handler runs. */
+/* A newer version there is; valid while the handler runs (from uniapi_updater_available: see there). */
 typedef struct uniapi_update_release {
     const char* version;
     const char* notes;
@@ -59,6 +59,9 @@ void uniapi_updater_came_up(uniapi_updater* updater);
 /* Whether this copy can be replaced: not in a folder that isn't writable, or a package's. */
 int uniapi_updater_can_install(const uniapi_updater* updater);
 int uniapi_updater_ready(const uniapi_updater* updater);
+/* What on_available told of last: fills out (may be NULL) and returns 1; 0, and *out zeroed, when
+ * there is none. Its texts are valid until the next uniapi_updater_available or _free. */
+int uniapi_updater_available(uniapi_updater* updater, uniapi_update_release* out);
 
 typedef void (*uniapi_update_available_handler)(void* user, const uniapi_update_release* release);
 typedef void (*uniapi_update_progress_handler)(void* user, uint64_t done, uint64_t total);

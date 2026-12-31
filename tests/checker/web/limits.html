@@ -9,8 +9,9 @@
 <meta charset="utf-8">
 <title>uniapi checker: limits and background</title>
 <style>
-    /* No background of its own: the navy is the window's backgroundColor ("#1b2636"). */
-    :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; color: #e6edf5; }
+    /* No background of its own: the navy is the window's backgroundColor ("#1b2636").
+       No color-scheme: dark either: WebKitGTK would paint its own dark grey over it. */
+    :root { font: 15px/1.5 system-ui, sans-serif; color: #e6edf5; }
     body { margin: 0; padding: 18px 22px; display: grid; gap: 10px; }
     h1 { margin: 0; font-size: 18px; }
     p { margin: 0; }

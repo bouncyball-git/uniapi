@@ -1054,7 +1054,8 @@ gives a `uniapi_window*`; `uniapi_window_navigate`, `_expose`, `_on`, `_emit`, `
 `_set_title`, `_set_size`, ... act on it, and `uniapi_main_window(app)` is the main window as
 one. `uniapi_stream_add_window(stream, window)` / `_remove_window` send a stream to more windows,
 and `uniapi_sink_add_window(sink, window)` / `_remove_window` a sink's slots to more pages (page to
-page).
+page). `uniapi_sender(app)`, inside a handler, is the window whose page called or sent the event;
+`uniapi_windows(app, list, max)` lists the further windows open now.
 
 ### JavaScript (`js/uniapi.js`, served at `/uniapi/uniapi.js`)
 

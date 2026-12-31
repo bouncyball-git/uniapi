@@ -211,5 +211,11 @@ int main() {
     app.navigate("/index.html");
     app.run();
     app.setUnderlay(nullptr);
+#ifdef __linux__
+    // Both windows closed with a layer once set: nothing of theirs was used after it was gone.
+    checks.Check("closing the windows used no widget that was gone (no failed GTK assertion)", FailedAssertions().empty(),
+                 FailedAssertions());
+    std::printf("underlay, after the app ended: %d passed, %d failed\n", checks.passed, checks.failed);
+#endif
     return checks.failed == 0 && started ? 0 : 1;
 }

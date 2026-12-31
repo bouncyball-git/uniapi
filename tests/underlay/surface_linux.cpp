@@ -9,7 +9,17 @@
 
 #include <gtk/gtk.h>
 
+#include <cstring>
+
 namespace {
+
+std::string failedAssertions;
+
+// GLib's log, passed on; what fails an assertion (g_return_if_fail) is kept.
+void OnLog(const gchar* domain, GLogLevelFlags level, const gchar* message, gpointer) {
+    if (message && std::strstr(message, "assertion")) failedAssertions += std::string(message) + "; ";
+    g_log_default_handler(domain, level, message, nullptr);
+}
 
 class GtkSurface final : public Surface {
 public:
@@ -51,7 +61,12 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Surface> MakeSurface(Rgb colour, std::string&) { return std::make_unique<GtkSurface>(colour); }
+std::unique_ptr<Surface> MakeSurface(Rgb colour, std::string&) {
+    g_log_set_default_handler(OnLog, nullptr);
+    return std::make_unique<GtkSurface>(colour);
+}
+
+std::string FailedAssertions() { return failedAssertions; }
 
 bool CanReadPixels() { return false; }
 

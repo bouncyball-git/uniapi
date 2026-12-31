@@ -60,6 +60,7 @@ app.on('ping', (data) => app.emit('pong', { got: data }));
 
 app.expose({
     jsAdd: (a, b) => a + b,
+    askWhoCalls: () => app.native.whoCalls(),  // the app's function, from this window's page
     jsThrows: () => { throw new Error('js boom'); },
     jsBytes: () => ({ label: 'b', data: new Uint8Array([1, 2, 3]) }),
     jsBytesInfo: (bytes) => ({ isBytes: bytes instanceof Uint8Array, size: bytes.length, sum: weighted(bytes) }),

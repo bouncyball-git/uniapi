@@ -228,6 +228,9 @@ typedef void (*uniapi_page_handler)(void* user, const char* page);
 void uniapi_on_connect(uniapi_app* app, uniapi_page_handler handler, void* user);
 void uniapi_on_disconnect(uniapi_app* app, uniapi_page_handler handler, void* user);
 int uniapi_connected(const uniapi_app* app);
+/* The name the main window's page gave uniapi.connect(), "" before one connected; free it. NULL
+ * off the UI thread. */
+char* uniapi_page(const uniapi_app* app);
 int uniapi_shared_memory(const uniapi_app* app);
 
 /* --- Window and event loop ------------------------------------------------------------------- */
@@ -440,6 +443,14 @@ void uniapi_window_options_init(uniapi_window_options* options); /* fills in the
  * freed. NULL where the platform can't open more windows yet. */
 uniapi_window* uniapi_open_window(uniapi_app* app, const uniapi_window_options* options);
 uniapi_window* uniapi_main_window(uniapi_app* app);
+/* The further windows open now (not the main window), up to max of them into out: how many there
+ * are. UI thread only; 0 elsewhere. */
+int uniapi_windows(const uniapi_app* app, uniapi_window** out, int max);
+/* The window whose page sent the call or event being handled now: inside a uniapi_handler or a
+ * uniapi_event_handler while it runs (a further window's page reaching the app's handlers is that
+ * window; the main one's: uniapi_main_window(app)). NULL anywhere else. A reply answered later
+ * doesn't need it: it goes back to the page that called. */
+uniapi_window* uniapi_sender(const uniapi_app* app);
 /* As its close button, without asking its close handler; the main one: the app. */
 void uniapi_window_close(uniapi_window* window);
 /* The engine's developer tools on the window's page, with dev_tools on (Window::openDevTools);
@@ -461,6 +472,7 @@ int uniapi_window_call(uniapi_window* window, const char* function, const char* 
 void uniapi_window_on_connect(uniapi_window* window, uniapi_page_handler handler, void* user);
 void uniapi_window_on_disconnect(uniapi_window* window, uniapi_page_handler handler, void* user);
 int uniapi_window_connected(const uniapi_window* window);
+char* uniapi_window_page(const uniapi_window* window); /* as uniapi_page; free it */
 int uniapi_window_shared_memory(const uniapi_window* window);
 char* uniapi_window_shared_bytes(uniapi_window* window, size_t size, unsigned char** data); /* see uniapi_shared_bytes */
 int uniapi_window_transfer_pool(const uniapi_window* window, uniapi_transfer_pool_info* out); /* see uniapi_transfer_pool */
@@ -539,6 +551,7 @@ int uniapi_json_get_bool(const char* json, const char* pointer, int* value);
 
 char* uniapi_executable_path(void); /* free it */
 char** uniapi_arguments(void);      /* without the program; NULL-terminated; uniapi_free_list */
+char* uniapi_command_line(void);    /* the arguments joined with spaces; free it */
 void uniapi_alert(const char* title, const char* message);
 void uniapi_free(void* memory);
 void uniapi_free_list(char** list);

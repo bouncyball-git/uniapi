@@ -244,6 +244,16 @@ static int on_main_close_requested(void* user, int reason) {
     return 1;
 }
 
+/* Which window's page called: uniapi_sender, compared with the ones C knows. */
+static void who_calls(void* user, const char* args, const uniapi_bytes* bytes, uniapi_reply* reply) {
+    uniapi_window* sender = uniapi_sender(app);
+    (void)user;
+    (void)args;
+    (void)bytes;
+    uniapi_reply_resolve(reply, !sender ? "\"none\"" : sender == window ? "\"further\"" :
+                                sender == uniapi_main_window(app) ? "\"main\"" : "\"unknown\"");
+}
+
 static void continue_later(void* user) {
     (void)user;
     next();
@@ -258,13 +268,21 @@ static void on_window_closed(void* user) {
     uniapi_post(app, continue_later, NULL); /* out of the window's close event */
 }
 
+static void on_window_who(void* user, int ok, const char* value, const uniapi_bytes* bytes) {
+    (void)user;
+    (void)bytes;
+    check("uniapi_sender in the app's handler: the further window, whose page called", ok && strcmp(value, "\"further\"") == 0,
+          value);
+    uniapi_window_close(window);
+}
+
 static void on_window_add(void* user, int ok, const char* value, const uniapi_bytes* bytes) {
     (void)user;
     (void)bytes;
     check("uniapi_window_call reaches that window's page", ok && strcmp(value, "42") == 0, value);
     check("uniapi_main_window is the app's window", uniapi_window_connected(uniapi_main_window(app)) == uniapi_connected(app)
               && uniapi_main_window(app) != NULL, "");
-    uniapi_window_close(window);
+    uniapi_window_call(window, "askWhoCalls", NULL, on_window_who, NULL);
 }
 
 static void on_window_connect(void* user, const char* page) {
@@ -273,6 +291,14 @@ static void on_window_connect(void* user, const char* page) {
     int hidden, shown, hidden_again, shown_again;
     check("a further window's page connects (uniapi_window_on_connect)",
           strcmp(page, "c-api") == 0 && uniapi_window_connected(window), page);
+    {
+        uniapi_window* open[4] = {NULL, NULL, NULL, NULL};
+        char* name = uniapi_window_page(window);
+        check("uniapi_window_page: the name its page connected with", name && strcmp(name, "c-api") == 0, name);
+        uniapi_free(name);
+        check("uniapi_windows: the further window, not the main one",
+              uniapi_windows(app, open, 4) == 1 && open[0] == window && !open[1] && uniapi_windows(app, NULL, 0) == 1, "");
+    }
     hidden = uniapi_window_visible(window);
     uniapi_window_show(window);
     shown = uniapi_window_visible(window);
@@ -429,6 +455,8 @@ static void on_pong(void* user, const char* data, const uniapi_bytes* bytes) {
     (void)user;
     (void)bytes;
     check("uniapi_emit and uniapi_on carry events both ways", uniapi_json_get_number(data, "/got/n", &n) && n == 7, data);
+    check("uniapi_sender in an event handler: the main window, whose page sent it",
+          uniapi_sender(app) != NULL && uniapi_sender(app) == uniapi_main_window(app), "");
     next();
 }
 
@@ -845,6 +873,11 @@ static void on_connect(void* user, const char* page) {
         begin_step("Connecting");
         check("the page connects", strcmp(page, "c-api") == 0, page);
         check("uniapi_connected is 1 once it has", uniapi_connected(app) == 1, "");
+        {
+            char* name = uniapi_page(app);
+            check("uniapi_page: the name it connected with", name && strcmp(name, "c-api") == 0, name);
+            uniapi_free(name);
+        }
         next();
         return;
     }
@@ -920,6 +953,18 @@ static void checks_before_run(void) {
     uniapi_free(text);
     list = uniapi_arguments();
     check("uniapi_arguments", list != NULL, "");
+    text = uniapi_command_line();
+    {
+        /* The arguments again, joined here. */
+        char joined[512] = "";
+        size_t i;
+        for (i = 0; list && list[i]; ++i) {
+            const size_t used = strlen(joined);
+            snprintf(joined + used, sizeof joined - used, "%s%s", i ? " " : "", list[i]);
+        }
+        check("uniapi_command_line: the arguments, joined with spaces", text && strcmp(text, joined) == 0, text);
+    }
+    uniapi_free(text);
     uniapi_free_list(list);
     {
         /* Every page here may use everything, by a rule: were its names lost on the way, no call
@@ -932,6 +977,10 @@ static void checks_before_run(void) {
         check("uniapi_allow takes a rule", uniapi_allow(app, "/*", everything, 1), uniapi_last_error());
     }
     check("uniapi_connected is 0 before uniapi_run", uniapi_connected(app) == 0, "");
+    text = uniapi_page(app);
+    check("before a page connects: uniapi_page \"\", uniapi_sender NULL, uniapi_windows 0",
+          text && !*text && uniapi_sender(app) == NULL && uniapi_windows(app, NULL, 0) == 0, text);
+    uniapi_free(text);
     {
         uniapi_options defaults;
         uniapi_options_init(&defaults);
@@ -997,6 +1046,7 @@ int main(void) {
     uniapi_expose(app, "makeBytes", make_bytes, NULL);
     uniapi_expose(app, "makeSharedBytes", make_shared_bytes, NULL);
     uniapi_expose(app, "badJson", bad_json, NULL);
+    uniapi_expose(app, "whoCalls", who_calls, NULL);
     uniapi_on(app, "pong", on_pong, NULL);
     uniapi_on_connect(app, on_connect, NULL);
     uniapi_on_disconnect(app, on_disconnect, NULL);

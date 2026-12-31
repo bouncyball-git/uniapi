@@ -10,6 +10,7 @@
 #include "c/c_internal.hpp"
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -18,10 +19,16 @@ using uniapi::c_api::GuardVoid;
 
 struct uniapi_updater {
     std::unique_ptr<uniapi::updater::Updater> updater;
+    std::optional<uniapi::updater::Release> release;  // uniapi_updater_available's: C reads its texts
 };
 
 namespace {
 std::string Text(const char* text) { return text ? text : ""; }
+
+// The release as C sees it; its texts are r's.
+uniapi_update_release ReleaseOf(const uniapi::updater::Release& r) {
+    return {r.version.c_str(), r.notes.c_str(), r.size, r.failedBefore ? 1 : 0};
+}
 }  // namespace
 
 extern "C" {
@@ -73,13 +80,22 @@ int uniapi_updater_can_install(const uniapi_updater* updater) {
 int uniapi_updater_ready(const uniapi_updater* updater) {
     return Guard(0, [&] { return updater->updater->ready() ? 1 : 0; });
 }
+int uniapi_updater_available(uniapi_updater* updater, uniapi_update_release* out) {
+    if (out) *out = {};
+    return Guard(0, [&] {
+        updater->release = updater->updater->available();
+        if (!updater->release) return 0;
+        if (out) *out = ReleaseOf(*updater->release);
+        return 1;
+    });
+}
 
 void uniapi_updater_on_available(uniapi_updater* updater, uniapi_update_available_handler handler, void* user) {
     GuardVoid([&] {
         updater->updater->onAvailable = nullptr;
         if (!handler) return;
         updater->updater->onAvailable = [handler, user](const uniapi::updater::Release& r) {
-            const uniapi_update_release release = {r.version.c_str(), r.notes.c_str(), r.size, r.failedBefore ? 1 : 0};
+            const uniapi_update_release release = ReleaseOf(r);
             handler(user, &release);
         };
     });

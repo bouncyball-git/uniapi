@@ -1367,11 +1367,14 @@ public:
 
     // The window is going (its widgets with it): no more events, the references let go.
     void Detach() {
+        if (overlay_) {  // (NULL: it went before the window's "destroy", as GTK 4 does it; its tick with it)
 #ifdef UNIAPI_GTK4
-        if (tick_ && overlay_) gtk_widget_remove_tick_callback(overlay_, tick_);
+            if (tick_) gtk_widget_remove_tick_callback(overlay_, tick_);
 #else
-        if (overlay_) g_signal_handlers_disconnect_by_data(overlay_, this);
+            g_signal_handlers_disconnect_by_data(overlay_, this);
 #endif
+            g_object_remove_weak_pointer(G_OBJECT(overlay_), reinterpret_cast<gpointer*>(&overlay_));
+        }
         tick_ = 0;
         overlay_ = nullptr;
         if (widget_) g_object_unref(widget_);
@@ -1388,6 +1391,7 @@ private:
         GtkWidget* view = GTK_WIDGET(view_);
         g_object_ref(view);
         overlay_ = gtk_overlay_new();
+        g_object_add_weak_pointer(G_OBJECT(overlay_), reinterpret_cast<gpointer*>(&overlay_));
 #ifdef UNIAPI_GTK4
         gtk_window_set_child(window_, nullptr);
         gtk_overlay_set_child(GTK_OVERLAY(overlay_), widget_);
@@ -1478,7 +1482,7 @@ private:
 
     GtkWindow* window_ = nullptr;
     WebKitWebView* view_ = nullptr;
-    GtkWidget* overlay_ = nullptr;      // made on first use; owned by the window
+    GtkWidget* overlay_ = nullptr;      // made on first use; owned by the window (NULL once it is gone)
     GtkWidget* widget_ = nullptr;       // the program's (a reference of ours while set)
     GtkWidget* placeholder_ = nullptr;  // under the view once the widget is taken away
     int background_ = -1;
