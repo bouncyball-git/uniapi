@@ -6,7 +6,7 @@
 // ways (text the app puts there is what other programs paste, and theirs is what the app reads),
 // a link and a new window to another site going outside (onExternalURL, which keeps them from
 // opening here) while the page stays, a file: navigation refused, files dropped on the window
-// reaching onFileDrop (macOS, through a test hook), and a second launch handing its arguments to
+// reaching onFileDrop (macOS), and a second launch handing its arguments to
 // the running app (singleInstance; the test starts itself again). Exits with 0 when every check
 // passes. The clipboard's text is put back at the end.
 //
@@ -489,7 +489,7 @@ int main() {
                      disconnects == 0 && app.connected() && external.size() == 2,
                      Join(external) + " disconnects " + std::to_string(disconnects));
 
-        // 3. Files dropped on the window (macOS: through a test hook).
+        // 3. Files dropped on the window (macOS: a drag as AppKit makes one).
         const std::vector<std::string> paths = {Utf8(temp / "a song.wav"), Utf8(temp / "b.txt")};
         if (Drop(kTitle, paths, 120, 80)) {
             const bool got = co_await WaitFor(app, [&] { return !dropped.empty(); });

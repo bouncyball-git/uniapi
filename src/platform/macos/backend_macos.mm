@@ -193,8 +193,6 @@ using uniapi::detail::MacWindow;
 @property(nonatomic, assign) MacWindow* host;
 // AppOptions::contextMenu off: its right-click menu keeps the text editing items only.
 @property(nonatomic, assign) BOOL editingMenuOnly;
-// For tests (tests/desktop): as if these files had been dropped at (x, y) in CSS pixels.
-- (void)uniapiTestDropPaths:(NSArray<NSString*>*)paths x:(NSInteger)x y:(NSInteger)y;
 @end
 
 // Cmd+Q, the app menu's Quit and the Dock's ask the main window's onCloseRequested
@@ -303,9 +301,14 @@ void ActivateApp() {
 }
 
 // A dialog shown before or outside a window should come up in front, also from a terminal.
+// Before run() the system doesn't heed the call yet: the dialog lay on top, but the keyboard stayed
+// with the terminal. So it is asked again once the dialog's own loop runs.
 void ActivateForDialog() {
     InitApp();
     ActivateApp();
+    if (!NSApp.active) {
+        [NSRunLoop.mainRunLoop performInModes:@[ NSModalPanelRunLoopMode ] block:^{ ActivateApp(); }];
+    }
 }
 
 // Profiles: AppOptions::dataDirectory names one. WebKit keeps every profile in its own folder
@@ -1832,7 +1835,26 @@ void MacWindow::ApplyUnderlay() {
 
 @end
 
+// WebKit takes a drag only where the page asks for it (dragover), and AppKit then never gets to the
+// drop. Files are the app's, whatever the page does.
+static BOOL HoldsFiles(id<NSDraggingInfo> drag) {
+    return [drag.draggingPasteboard canReadObjectForClasses:@[ NSURL.class ]
+                                                    options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+}
+
 @implementation UniapiWebView
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    const NSDragOperation page = [super draggingEntered:sender];
+    return page == NSDragOperationNone && HoldsFiles(sender) ? NSDragOperationCopy : page;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    const NSDragOperation page = [super draggingUpdated:sender];
+    return page == NSDragOperationNone && HoldsFiles(sender) ? NSDragOperationCopy : page;
+}
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    const BOOL page = [super prepareForDragOperation:sender];
+    return page || HoldsFiles(sender);
+}
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     NSArray<NSURL*>* urls = [sender.draggingPasteboard readObjectsForClasses:@[ NSURL.class ]
                                                                      options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
@@ -1846,7 +1868,10 @@ void MacWindow::ApplyUnderlay() {
         }
         host->OnDrop(paths, int(point.x), int(point.y));
     }
-    return [super performDragOperation:sender];  // the page's drop event (a navigation to the file is refused)
+    // The page's drop event (a navigation to the file is refused). Taken all the same if it says no:
+    // the files would fly back to where they came from.
+    const BOOL page = [super performDragOperation:sender];
+    return page || urls.count > 0;
 }
 // AppOptions::contextMenu off: WebKit's menu keeps its text editing items (by their action, or
 // WebKit's identifier for Cut, Copy and Paste), with separators only between them; an empty menu
@@ -1876,13 +1901,6 @@ void MacWindow::ApplyUnderlay() {
     }
     if (menu.numberOfItems && [menu itemAtIndex:menu.numberOfItems - 1].isSeparatorItem)
         [menu removeItemAtIndex:menu.numberOfItems - 1];
-}
-- (void)uniapiTestDropPaths:(NSArray<NSString*>*)paths x:(NSInteger)x y:(NSInteger)y {
-    MacWindow* host = self.host;
-    if (!host) return;
-    std::vector<std::string> list;
-    for (NSString* path in paths) list.emplace_back(path.fileSystemRepresentation);
-    host->OnDrop(list, int(x), int(y));
 }
 @end
 

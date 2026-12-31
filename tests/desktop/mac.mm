@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0; see the LICENSE file at the project's root.
 // SPDX-License-Identifier: Apache-2.0
 
-// macOS side of the desktop test: a drop through the web view's test hook (a drag can't be made
-// here), and the clipboard as other programs see it (pbcopy, pbpaste). Objective-C++ so main.cpp
+// macOS side of the desktop test: a drag of files taken through the window's view as AppKit takes
+// one (the mouse stays the person's), and the clipboard as other programs see it (pbcopy, pbpaste). Objective-C++ so main.cpp
 // stays C++.
 
 #import <Cocoa/Cocoa.h>
@@ -12,19 +12,59 @@
 #include <string>
 #include <vector>
 
-// As if the files were dropped on the window with this title at (x, y): uniapi's web view
-// reports them as from a real drop. False if there is no such window.
+// What AppKit tells a view about a drag from the Finder.
+@interface TestDrag : NSObject <NSDraggingInfo>
+@property(nonatomic, strong) NSPasteboard* files;
+@property(nonatomic, strong) NSWindow* over;
+@property(nonatomic, assign) NSPoint at;
+@end
+@implementation TestDrag
+@synthesize draggingFormation, animatesToDestination, numberOfValidItemsForDrop;
+- (NSWindow*)draggingDestinationWindow { return self.over; }
+- (NSDragOperation)draggingSourceOperationMask { return NSDragOperationCopy | NSDragOperationLink | NSDragOperationGeneric; }
+- (NSPoint)draggingLocation { return self.at; }
+- (NSPoint)draggedImageLocation { return self.at; }
+- (NSImage*)draggedImage { return nil; }
+- (NSPasteboard*)draggingPasteboard { return self.files; }
+- (id)draggingSource { return nil; }  // another program's
+- (NSInteger)draggingSequenceNumber { return 1; }
+- (void)slideDraggedImageTo:(NSPoint)point {}
+- (NSSpringLoadingHighlight)springLoadingHighlight { return NSSpringLoadingHighlightNone; }
+- (void)resetSpringLoading {}
+- (void)enumerateDraggingItemsWithOptions:(NSDraggingItemEnumerationOptions)options
+                                  forView:(NSView*)view
+                                  classes:(NSArray<Class>*)classes
+                            searchOptions:(NSDictionary<NSPasteboardReadingOptionKey, id>*)search
+                               usingBlock:(void (^)(NSDraggingItem*, NSInteger, BOOL*))block {}
+@end
+
+// The files dragged over the window with this title and let go at (x, y). As with a real drag, the
+// view is asked first whether it takes them; if it says no, nothing is dropped. False if there is
+// no such window.
 bool Drop(const std::string& title, const std::vector<std::string>& paths, int x, int y) {
     NSString* wanted = [NSString stringWithUTF8String:title.c_str()];
     for (NSWindow* window in NSApp.windows) {
         if (![window.title isEqualToString:wanted]) continue;
         NSView* view = window.contentView;
-        SEL hook = NSSelectorFromString(@"uniapiTestDropPaths:x:y:");
-        if (![view respondsToSelector:hook]) return false;
-        NSMutableArray<NSString*>* list = [NSMutableArray array];
-        for (const std::string& path : paths) [list addObject:[NSString stringWithUTF8String:path.c_str()]];
-        using Hook = void (*)(id, SEL, NSArray<NSString*>*, NSInteger, NSInteger);
-        reinterpret_cast<Hook>([view methodForSelector:hook])(view, hook, list, x, y);
+        NSMutableArray<NSURL*>* urls = [NSMutableArray array];
+        for (const std::string& path : paths) [urls addObject:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]]];
+        TestDrag* drag = [TestDrag new];
+        drag.files = [NSPasteboard pasteboardWithUniqueName];
+        [drag.files writeObjects:urls];
+        drag.over = window;
+        drag.at = [view convertPoint:NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds) - y) toView:nil];
+        NSDragOperation takes = [view draggingEntered:drag];
+        for (int i = 0; i < 10; ++i) {  // WebKit asks the page, and answers a moment later
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            takes = [view draggingUpdated:drag];
+        }
+        if (takes == NSDragOperationNone) {
+            std::printf("  (the window doesn't take the files)\n");
+            [view draggingExited:drag];
+        } else if ([view prepareForDragOperation:drag] && [view performDragOperation:drag]) {
+            [view concludeDragOperation:drag];
+        }
+        [drag.files releaseGlobally];
         return true;
     }
     return false;

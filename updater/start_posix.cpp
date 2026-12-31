@@ -7,7 +7,11 @@
 #include "native.hpp"
 
 #ifdef __APPLE__
+#include "install.hpp"
+
 #include <crt_externs.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #endif
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -59,6 +63,17 @@ bool StartAfterExit(const std::string& program) {
     for (std::string& text : environment) envp.push_back(text.data());
     argv.push_back(nullptr);
     envp.push_back(nullptr);
+#ifdef __APPLE__
+    // An .app the system started is started by the system again. As a child of this process it
+    // would answer to macOS as a part of it, and this one's file is gone after an update: what
+    // needs the person's leave (their folders, the camera) was refused without asking them.
+    const std::string bundle = getppid() == 1 ? BundleOf(std::filesystem::u8path(program)).u8string() : "";
+    std::vector<std::string> opening = {"/usr/bin/open", "-n", bundle, "--args"};  // it hands on its environment
+    opening.insert(opening.end(), arguments.begin() + 1, arguments.end());
+    std::vector<char*> openArgv;
+    for (std::string& text : opening) openArgv.push_back(text.data());
+    openArgv.push_back(nullptr);
+#endif
     // A child that waits for the end of a pipe only this process holds open, then becomes the
     // program. Between fork and execve only what is allowed there (threads are running here).
     int ends[2];
@@ -87,6 +102,15 @@ bool StartAfterExit(const std::string& program) {
         // is over once this process has another parent.
         const timespec moment{0, 1000000};
         while (getppid() == parent) nanosleep(&moment, nullptr);
+#ifdef __APPLE__
+        pid_t opener;
+        int status = 0;
+        if (!bundle.empty() && posix_spawn(&opener, openArgv[0], nullptr, nullptr, openArgv.data(), envp.data()) == 0) {
+            while (waitpid(opener, &status, 0) < 0 && errno == EINTR) {
+            }
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) _exit(0);
+        }  // it couldn't: started from here then
+#endif
         execve(path, argv.data(), envp.data());
         _exit(127);
     }

@@ -173,6 +173,12 @@ int App(const std::string& ownVersion) {
     version = ownVersion.substr(0, ownVersion.find(' '));
     const bool broken = ownVersion != version;  // "1.1.0 broken": ends before its page is there
     Log("start " + what);
+#ifdef __APPLE__
+    if (what == "opened") {  // the system names every start of its own anew
+        const char* service = std::getenv("XPC_SERVICE_NAME");
+        Log(std::string("service ") + (service ? service : ""));
+    }
+#endif
 
     uniapi::AppOptions options;
     options.title = "uniapi updater test";
@@ -445,6 +451,20 @@ struct Test {
         std::string Version() const { return ReadAll(root / kData / "version"); }
         bool Tidy() const { return !fs::exists(up::UpdateFolder(root / kProgram)); }
         void Start() { child = Spawn(command); }
+#ifdef __APPLE__
+        // As the Finder does it. (Wait() is then for `open`, not for the app.)
+        void Open() {
+            std::vector<std::string> opening = {"/usr/bin/open", "-n", "-g", (root / "Mixer.app").string(), "--args"};
+            opening.insert(opening.end(), command.begin() + 1, command.end());
+            child = Spawn(opening);
+        }
+        // What follows `start` in the first line that begins with it.
+        std::string After(const std::string& start) const {
+            const std::string text = "\n" + Text();
+            const size_t at = text.find("\n" + start);
+            return at == std::string::npos ? "" : text.substr(at + 1 + start.size(), text.find('\n', at + 1) - at - 1 - start.size());
+        }
+#endif
         // The process started here is over (what it started itself may not be).
         void Wait() { WaitFor(std::exchange(child, kNoProcess)); }
         // Until `line` is there so many times.
@@ -606,6 +626,18 @@ void Test::All() {
         }
         Check("nothing was installed or left behind", bad.Version() == "1.0.0" && bad.Tidy() && text.find("ready") == std::string::npos);
     }
+
+#ifdef __APPLE__
+    {
+        Mixer opened = Install("opened", "opened", {Url("good")});
+        opened.Open();
+        opened.Wait();
+        const bool over = opened.Until("1.1.0 over");
+        const std::string first = opened.After("1.0.0 service "), second = opened.After("1.1.0 service ");
+        Check("an app the system started is started by the system again, with its arguments", over && opened.Version() == "1.1.0" && opened.Tidy() &&
+              first.rfind("application.org.example.mixer.", 0) == 0 && second.rfind("application.org.example.mixer.", 0) == 0 && first != second, opened.Text());
+    }
+#endif
 
     // 1.1.0 never comes up: started by the update, then by the person; the third start brings
     // 1.0.0 back, which starts and is told that 1.1.0 failed here.

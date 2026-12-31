@@ -93,7 +93,7 @@ set_tests_properties(lifecycle PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 # The desktop test: what crosses between the app and the desktop. The clipboard both ways (as
 # other programs see it: wl-copy/wl-paste or xclip on Linux, pbcopy/pbpaste, PowerShell), links
 # and new windows to other sites going outside (onExternalURL), a file: navigation refused, files
-# dropped on the window (macOS, through a hook in desktop/mac.mm), and a second launch handed to
+# dropped on the window (macOS, a drag as AppKit makes one: desktop/mac.mm), and a second launch handed to
 # the running app (singleInstance: the test starts itself again).
 add_executable(uniapi_desktop_test desktop/main.cpp)
 if(APPLE)
