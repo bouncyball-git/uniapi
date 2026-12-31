@@ -262,6 +262,18 @@ if(UNIX AND NOT APPLE)
     uniapi_embed(uniapi_modal_test modal_web "${CMAKE_CURRENT_SOURCE_DIR}/modal/web")
     add_test(NAME modal COMMAND uniapi_modal_test)
     set_tests_properties(modal PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE SKIP_RETURN_CODE 3)
+
+    # The drop test (Linux): files dragged onto a window with a mouse, on a hidden X screen of its
+    # own (Xvfb, xdotool; without them skipped).
+    add_executable(uniapi_drop_test drop/main.cpp drop/source.c)
+    set_target_properties(uniapi_drop_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    target_link_libraries(uniapi_drop_test PRIVATE uniapi ${uniapi_webkit})
+    if(uniapi_gtk_define)
+        target_compile_definitions(uniapi_drop_test PRIVATE ${uniapi_gtk_define})
+    endif()
+    uniapi_embed(uniapi_drop_test drop_web "${CMAKE_CURRENT_SOURCE_DIR}/drop/web")
+    add_test(NAME drop COMMAND uniapi_drop_test)
+    set_tests_properties(drop PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE SKIP_RETURN_CODE 3)
 endif()
 
 # The underlay test: Window::setUnderlay against a real web view, checked by the window's pixels

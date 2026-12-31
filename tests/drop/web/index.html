@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>uniapi drop test</title>
+<style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 24px; }
+</style>
+</head>
+<body>
+<p>Files are dragged here.</p>
+<script src="/uniapi/uniapi.js"></script>
+<script>
+const app = uniapi.connect({ page: 'main' });
+// GTK 3, where the page sees a drag: how often one moved over it.
+addEventListener('dragover', () => app.emit('dragover', true));
+</script>
+</body>
+</html>

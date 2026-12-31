@@ -411,6 +411,9 @@ navigation refused; on macOS dropped files; a second launch handed to the runnin
 size, on top, placements put back and remembered, for a further window and across runs for the
 main window; the position checks n/a where windows can't be placed), `uniapi_modal_test` (Linux: a modal window keeping clicks from the main window, with clicks made
 inside the app on GTK 3; skipped on GTK 4, which can't make events: `--by-hand` there),
+`uniapi_drop_test` (Linux: files dragged onto a window with a mouse reach `onFileDrop` once, at the
+drop, and not when they are let go elsewhere; on a hidden X screen of its own, so it needs `Xvfb` and
+`xdotool` and is skipped without them),
 `uniapi_strict_test --exit` and `--loose --exit` (`strictCalls` refusing an extra argument and
 an unknown field, and the default letting them through), `uniapi_permissions_test --exit`
 (`allow()`: what each page may use, and a page that changes its address, rewrites itself or
@@ -1368,6 +1371,7 @@ tests/permissions/       permissions test: App::allow and the ways round it (run
 tests/updater/           updater tests: releases, the swap, real updates (`ctest -R updater`)
 tests/strict/            strict calls test: strictCalls on and off (run with ctest)
 tests/modal/             modal test (Linux): a modal window keeps clicks from the main window
+tests/drop/              drop test (Linux): files dragged onto a window, on a hidden screen (run with ctest)
 tray/                    the tray: uniapi_tray, linked by apps that use it (tray.hpp, tray.h)
 updater/                 the updater: uniapi_updater, linked by apps that use it (updater.hpp, updater.h); release/: uniapi-release; monocypher/: Ed25519 (BSD-2-Clause or CC0)
 tests/checker/           checker app: the checks by hand (dialogs, alert, window), C++
