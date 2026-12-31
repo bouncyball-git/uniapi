@@ -4,8 +4,8 @@
 
 // uniapi_embed_tool: writes the C++ file uniapi_embed() compiles in (cmake/UniapiEmbed.cmake).
 // It runs at build time on the machine that builds, in one pass over each file, so embedding
-// costs milliseconds per megabyte (the CMake-only way, still the fallback when cross-compiling,
-// costs seconds).
+// costs milliseconds per megabyte (the CMake-only way, still the fallback where a cross build finds
+// no compiler for the machine that builds, costs seconds).
 //
 //   uniapi_embed_tool <name> <directory> <list> <output.cpp> [--minify <esbuild>]
 //                     [--minify-markup <minify>] [--esbuild <esbuild>] [--bundle <entry>]...

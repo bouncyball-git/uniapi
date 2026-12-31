@@ -79,8 +79,13 @@ extern \"C\" const unsigned char uniapi_incbin_probe[];
 __asm__(\".section .rodata\\n.balign 16\\n.globl uniapi_incbin_probe\\n.hidden uniapi_incbin_probe\\nuniapi_incbin_probe:\\n.incbin \\\"${probe}.bin\\\"\\n.byte 0\\n.previous\\n\");
 int main() { return uniapi_incbin_probe[0] == 'u' && uniapi_incbin_probe[5] == 'i' && uniapi_incbin_probe[6] == 0 ? 0 : 1; }
 ")
-    try_run(incbin_run incbin_compiled "${probe}" "${probe}.cpp")
     set(UNIAPI_INCBIN_WORKS OFF)
+    if(CMAKE_CROSSCOMPILING)  # it can't run here: that it compiles and links has to do
+        try_compile(incbin_compiled "${probe}" "${probe}.cpp")
+        set(incbin_run 0)
+    else()
+        try_run(incbin_run incbin_compiled "${probe}" "${probe}.cpp")
+    endif()
     if(incbin_compiled AND incbin_run EQUAL 0)
         set(UNIAPI_INCBIN_WORKS ON)
     endif()
@@ -96,7 +101,7 @@ option(UNIAPI_EMBED_INCBIN "uniapi_embed(): bring the bytes in with the assemble
 option(UNIAPI_EMBED_MINIFY "uniapi_embed(): minify .js and .css files with esbuild (the engine parses less, less is stored)" ON)
 set(UNIAPI_ESBUILD "" CACHE FILEPATH "esbuild to minify with (empty: the pinned 0.24.0, fetched)")
 set(UNIAPI_ESBUILD_EXECUTABLE "" CACHE INTERNAL "")
-if(UNIAPI_EMBED_MINIFY AND NOT CMAKE_CROSSCOMPILING)
+if(UNIAPI_EMBED_MINIFY)
     if(UNIAPI_ESBUILD)
         set(UNIAPI_ESBUILD_EXECUTABLE "${UNIAPI_ESBUILD}" CACHE INTERNAL "")
     else()
@@ -149,7 +154,7 @@ endif()
 # Windows on ARM64: there those files are embedded as written. UNIAPI_MINIFY names another.
 set(UNIAPI_MINIFY "" CACHE FILEPATH "tdewolff/minify to minify .html, .svg and .json with (empty: the pinned 2.24.21, fetched)")
 set(UNIAPI_MINIFY_EXECUTABLE "" CACHE INTERNAL "")
-if(UNIAPI_EMBED_MINIFY AND NOT CMAKE_CROSSCOMPILING)
+if(UNIAPI_EMBED_MINIFY)
     if(UNIAPI_MINIFY)
         set(UNIAPI_MINIFY_EXECUTABLE "${UNIAPI_MINIFY}" CACHE INTERNAL "")
     else()
@@ -193,22 +198,9 @@ if(UNIAPI_EMBED_MINIFY AND NOT CMAKE_CROSSCOMPILING)
     endif()
 endif()
 
-# The embed tool runs during the build on the machine that builds: not when cross-compiling
-# (uniapi_embed then falls back to a CMake script, slower and without compression).
-if(NOT CMAKE_CROSSCOMPILING)
-    add_executable(uniapi_embed_tool tools/embed/embed.cpp "${miniz_SOURCE_DIR}/miniz.c")
-    uniapi_icon(uniapi_embed_tool)
-    target_include_directories(uniapi_embed_tool PRIVATE "${miniz_SOURCE_DIR}")
-    target_compile_definitions(uniapi_embed_tool PRIVATE MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO MINIZ_NO_TIME
-                               MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
-    # Built optimized whatever the build type: it runs at every embed. (MSVC: not in Debug, whose
-    # run-time checks, /RTC1, refuse /O2.)
-    if(MSVC)
-        target_compile_options(uniapi_embed_tool PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2>)
-    else()
-        target_compile_options(uniapi_embed_tool PRIVATE -O2)
-    endif()
-endif()
+# The embed tool runs during the build, so it is built for the machine that builds, also when
+# cross-compiling (UNIAPI_EMBED_TOOL, UNIAPI_HOST_CC, UNIAPI_HOST_CXX).
+include(cmake/UniapiEmbedTool.cmake)
 
 # --- The library --------------------------------------------------------------------------
 

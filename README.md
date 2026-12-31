@@ -184,6 +184,7 @@ loader linked statically).
 | `UNIAPI_EMBED_MINIFY` | `ON` | `uniapi_embed()` minifies `.js` and `.css` files with esbuild, and `.html`, `.svg` and `.json` with tdewolff/minify (both fetched, pinned) before embedding them; `UNIAPI_ESBUILD` and `UNIAPI_MINIFY` name other copies. |
 | `UNIAPI_EMBED_COMPRESS` | `OFF` | `uniapi_embed()` stores files that shrink by a tenth or more zlib-compressed, for a smaller program file; they are inflated each time they are served. `COMPRESS` does it for one call. |
 | `UNIAPI_EMBED_INCBIN` | `ON` with GCC/Clang on Linux (if a test program using it works), else `OFF` | `uniapi_embed()` brings the bytes in with the assembler's `.incbin` instead of compiling C++ arrays: no compile time for the data. |
+| `UNIAPI_HOST_CC`, `UNIAPI_HOST_CXX`, `UNIAPI_EMBED_TOOL` | empty | Cross-compiling: the compilers for the machine that builds, which the embed tool is built with (empty: found), or a finished `uniapi_embed_tool`. See [Embedding pages](#embedding-pages). |
 | `UNIAPI_GC_SECTIONS` | `ON` | GCC/Clang on Linux: apps that link uniapi drop the functions and data nothing uses (`-ffunction-sections -fdata-sections`, `-Wl,--gc-sections`), as MSVC's Release linker does by itself. A larger app: 1004 KB → 725 KB stripped. macOS: `-Wl,-dead_strip` (Apple's linker needs no compiler flags for it); the same app 1015 KB → 763 KB. |
 | `UNIAPI_STRIP` | `ON` | GCC/Clang on Linux and macOS: Release and MinSizeRel apps (and the web process extension) are linked stripped (`-s`): no symbol table, as MSVC's exes (theirs goes to a `.pdb`). Debug and RelWithDebInfo keep theirs; `OFF` keeps it in Release too, e.g. for crash reports. macOS: `-Wl,-x`, the local symbols (nearly all; Apple's linker has no full strip, and `strip` afterwards saved only 10 KB more); a larger app 763 KB → 563 KB. |
 
@@ -282,13 +283,14 @@ changed are embedded again:
 
   The files that went into a bundle are not embedded by themselves; every other file is, as
   without `BUNDLE`. Bundles are minified like the rest; with `NO_MINIFY` they are bundled and
-  left readable. It needs the embed tool and an esbuild: it is refused when cross-compiling,
-  and with `UNIAPI_EMBED_MINIFY=OFF` unless `UNIAPI_ESBUILD` names an esbuild.
+  left readable. It needs an esbuild: with `UNIAPI_EMBED_MINIFY=OFF` it is refused unless
+  `UNIAPI_ESBUILD` names one.
 - `KEEP` names files to embed as they are, not minified, by patterns for the file's name
   (`*` any characters, `?` one, `[a-z]` a set): `KEEP "*.min.js"` for scripts that are
   minified already, or files that must stay byte for byte what they are.
 - Compression is an option, off by default: it makes the program file smaller and nothing
-  faster. With `COMPRESS` (one call) or `UNIAPI_EMBED_COMPRESS=ON` (all; `NO_COMPRESS` then
+  faster, and the pages can't be read in the program as plain text (no protection: who wants to
+  can unpack them). With `COMPRESS` (one call) or `UNIAPI_EMBED_COMPRESS=ON` (all; `NO_COMPRESS` then
   leaves one call out) files that shrink by a tenth or more (text: HTML, JS, CSS, JSON,
   SVG...) are stored zlib-compressed; formats that are compressed already (images, fonts,
   media, archives) are stored as they are. A compressed file is inflated each time a page asks
@@ -315,9 +317,13 @@ the page's requests, which is the UI thread, and hands the engine the plain byte
 freed when sent. Inflating runs at about 250 MB a second (zlib's speed, measured on Linux; a
 660 KB script takes about 2 ms, 10 MB about 40 ms), each time the file is asked for. The
 embedding used to be a
-CMake script that took about 40 s for 400 KB and grew with the square of the size; it is still
-the fallback when cross-compiling, where the tool can't run on the build machine, now linear
-but slower (about 3 s per megabyte) and uncompressed.
+CMake script that took about 40 s for 400 KB and grew with the square of the size.
+
+**Cross-compiling** embeds the same way: minified, bundled and compressed as asked. The tool has
+to run on the machine that builds, so CMake builds it for that machine while it configures, with
+the compiler it finds there (`UNIAPI_HOST_CC` and `UNIAPI_HOST_CXX` name others, `UNIAPI_EMBED_TOOL`
+a finished tool). Where there is none, CMake warns, `BUNDLE` is refused, and the CMake script does
+the rest: files as they are, at about 3 s per megabyte.
 
 ### Installing an app
 

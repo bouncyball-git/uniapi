@@ -122,10 +122,14 @@ add_test(NAME icon COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/icon
 
 # The embed test: uniapi_embed()'s BUNDLE, by running the embed tool on tests/embed/web: entries
 # bundled with what they import, the parts not embedded by themselves. No window. Where the
-# tool and an esbuild are there (not when cross-compiling).
+# tool and an esbuild are there.
 if(TARGET uniapi_embed_tool AND UNIAPI_ESBUILD_EXECUTABLE)
     add_test(NAME embed COMMAND ${CMAKE_COMMAND} "-DTOOL=$<TARGET_FILE:uniapi_embed_tool>" "-DESBUILD=${UNIAPI_ESBUILD_EXECUTABLE}"
                                 "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/embed-test" -P "${CMAKE_CURRENT_SOURCE_DIR}/embed/check.cmake")
+    # ...and when building for another system: the tool is then built for this one.
+    add_test(NAME embed.cross COMMAND ${CMAKE_COMMAND} "-DGENERATOR=${CMAKE_GENERATOR}" "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+                                      "-DESBUILD=${UNIAPI_ESBUILD_EXECUTABLE}" "-DMINIZ=${miniz_SOURCE_DIR}"
+                                      "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/embed-cross-test" -P "${CMAKE_CURRENT_SOURCE_DIR}/embed/cross.cmake")
 endif()
 
 # The placement test: where a window is and how (size, position, centring, minimised, maximised

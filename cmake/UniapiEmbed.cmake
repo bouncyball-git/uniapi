@@ -18,8 +18,10 @@
 # shrink by a tenth or more are stored zlib-compressed, for a smaller program file, and
 # inflated each time they are served. With GCC or Clang on Linux the bytes come in through the assembler's .incbin and
 # cost no compile time (UNIAPI_EMBED_INCBIN); elsewhere they are C++ byte arrays (MSVC compiles
-# about a megabyte a second). Cross-compiling, where the tool can't run, a CMake script writes
-# the byte arrays instead, uncompressed and slower (seconds per megabyte).
+# about a megabyte a second). Cross-compiling works the same: the tool is then built for the
+# machine that builds (UniapiEmbedTool.cmake). Only where that machine has no compiler of its own
+# does a CMake script write the byte arrays instead, files as they are and slower (seconds per
+# megabyte); CMake warns of it.
 #
 # KEEP names files to embed as they are, not minified: patterns for the file's name, with *
 # (any characters), ? (one) and [a-z] sets, like "*.min.js". For files that are minified
@@ -29,8 +31,8 @@
 # with esbuild: each entry and everything it imports become one file, embedded under the
 # entry's path (a script as an ES module), so the page refers to the same path before and
 # after. The files that went into a bundle are not embedded by themselves. Bundles are
-# minified like the rest (not with NO_MINIFY). It needs the embed tool and esbuild: not when
-# cross-compiling, and not with UNIAPI_EMBED_MINIFY=OFF unless UNIAPI_ESBUILD names an esbuild.
+# minified like the rest (not with NO_MINIFY). It needs the embed tool and esbuild: not with
+# UNIAPI_EMBED_MINIFY=OFF unless UNIAPI_ESBUILD names an esbuild.
 
 set(UNIAPI_EMBED_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/embed_files.cmake" CACHE INTERNAL "")
 
@@ -100,7 +102,7 @@ function(uniapi_embed target name directory)
             VERBATIM)
     else()
         if(EMBED_BUNDLE)
-            message(FATAL_ERROR "uniapi_embed(${name}): BUNDLE needs the embed tool, which can't run when cross-compiling")
+            message(FATAL_ERROR "uniapi_embed(${name}): BUNDLE needs the embed tool, and there is none for this machine (see the warning above)")
         endif()
         add_custom_command(
             OUTPUT "${output}"
