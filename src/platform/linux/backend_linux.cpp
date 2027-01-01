@@ -252,12 +252,39 @@ std::string JsString(const std::string& text) {
 }
 
 // What a web view's requests go to: the main window (LinuxBackend) or a further window
-// (LinuxWindow). Kept on the view under kBackendKey, so it dies with the view.
+// (LinuxWindow). Kept on the view under kBackendKey, until its window goes (UnhookView).
 class ViewHost {
 public:
     virtual ~ViewHost() = default;
     virtual void OnSchemeRequest(WebKitURISchemeRequest* request) = 0;
 };
+
+// Each window keeps a reference of its own to its web view: GTK 4 frees a window's children
+// before its "destroy", and the app's onClosed still uses the view (its size, messages to the
+// page). Given back in two steps, for WebKit may keep a view longer than its window (until
+// JavaScript asked of it has answered): first nothing of it reaches `host` any more...
+void UnhookView(WebKitWebView* view, gpointer host) {
+    if (!view) return;
+    g_signal_handlers_disconnect_by_data(view, host);
+    g_signal_handlers_disconnect_by_data(webkit_web_view_get_user_content_manager(view), host);
+    g_object_set_data(G_OBJECT(view), kBackendKey, nullptr);
+}
+
+// ...then, its window gone, the reference. A view WebKit still keeps (GTK 4; GTK 3 ends it with
+// its window) gets an empty page: its own would run on unseen, and perhaps never answer.
+void ReleaseView(WebKitWebView*& view) {
+    if (!view) return;
+    WebKitWebView* left = std::exchange(view, nullptr);
+#ifdef UNIAPI_GTK4
+    g_object_add_weak_pointer(G_OBJECT(left), reinterpret_cast<gpointer*>(&left));
+    g_object_unref(left);
+    if (!left) return;
+    g_object_remove_weak_pointer(G_OBJECT(left), reinterpret_cast<gpointer*>(&left));
+    webkit_web_view_load_uri(left, "about:blank");
+#else
+    g_object_unref(left);
+#endif
+}
 
 // A message to the page: window.__uniapi.receive(text). Calls run in order in the page. Before
 // uniapi.js has loaded there is nobody to receive them, same as on the other platforms: the
@@ -1908,12 +1935,12 @@ public:
         GtkWidget* view = webkit_web_view_new_with_context(context);
         if (ownContext) g_object_unref(context);  // the view keeps it
 #endif
-        webview_ = WEBKIT_WEB_VIEW(view);
+        webview_ = WEBKIT_WEB_VIEW(g_object_ref_sink(view));  // ours too, until ReleaseView
         NoPageCache(webview_);
         if (options_.devTools) AllowDevTools(webview_);
         if (!options_.contextMenu) LimitContextMenu(webview_);
         ApplyBackground(GTK_WIDGET(window_), webview_, ColorValue(options_.backgroundColor));
-        g_object_set_data(G_OBJECT(view), kBackendKey, static_cast<ViewHost*>(this));  // for OnSchemeRequestOfView; dies with the view
+        g_object_set_data(G_OBJECT(view), kBackendKey, static_cast<ViewHost*>(this));  // for OnSchemeRequestOfView; until UnhookView
         placement_.Attach(window_, webview_);
 
         WebKitUserContentManager* manager = webkit_web_view_get_user_content_manager(webview_);
@@ -2006,7 +2033,7 @@ public:
 
     void Quit() override {
         if (!window_) return;
-        closeAsked_ = true;  // closes without asking (AskClose)
+        *closeAsked_ = true;  // closes without asking (AskClose)
         if (!gtk_widget_get_realized(GTK_WIDGET(window_))) {
             // Never shown (startHidden): gtk_window_close does nothing to a window that isn't
             // realized, and run() would never end.
@@ -2180,8 +2207,12 @@ public:
 
     // The close button, Alt+F4, the window manager's Close: the core decides. Quit doesn't ask.
     bool AskClose() {
-        if (closeAsked_ || !window_) return true;
-        return !events_.onCloseRequested || events_.onCloseRequested(CloseReason::Window);
+        if (*closeAsked_ || !window_) return true;
+        if (!events_.onCloseRequested) return true;
+        // quit() in the handler closes, whatever it returns: GTK 4 drops a close asked for while
+        // it asks about one. (A copy: a handler that waits may outlive the window.)
+        const std::shared_ptr<bool> asked = closeAsked_;
+        return events_.onCloseRequested(CloseReason::Window) || *asked;
     }
 
 #ifdef UNIAPI_GTK4
@@ -2888,14 +2919,16 @@ private:
     void OnDestroyed() {
         CloseWindows();  // every further window closes with the main one (their onClosed first)
         if (events_.onClosed) events_.onClosed();  // its placement read while the window is there
+        UnhookView(webview_, this);
+        g_cancellable_cancel(cancellable_);  // what it still waits for from the page
 #ifdef UNIAPI_GTK4
-        offstage_.Leave(false);  // closed before it appeared; the view is gone already
+        offstage_.Leave(false);  // closed before it appeared; GTK has taken the view out already
 #endif
         sizeCheck_.Stop();
         placement_.Detach();
         underlay_.Detach();
-        webview_ = nullptr;
         window_ = nullptr;
+        ReleaseView(webview_);
         if (loop_) g_main_loop_quit(loop_);
     }
 
@@ -2931,7 +2964,7 @@ private:
     guint revealTimer_ = 0;
     bool hidden_ = options_.startHidden;  // hide(), startHidden: not shown until SetVisible
     bool everShown_ = false;              // it has been shown (started hidden: once shown)
-    bool closeAsked_ = false;             // Quit: closing without asking (AskClose)
+    std::shared_ptr<bool> closeAsked_ = std::make_shared<bool>(false);  // Quit: closing without asking (AskClose)
     GtkPlacement placement_;
 #ifdef UNIAPI_GTK4
     GtkOffstage offstage_;  // not on screen until its page is drawn
@@ -2953,7 +2986,7 @@ private:
     bool handshakeSent_ = false;
     guint handshakeTimeout_ = 0;
     bool sharedMemory_ = false;
-    GCancellable* cancellable_ = g_cancellable_new();  // cancels the handshake when destroyed
+    GCancellable* cancellable_ = g_cancellable_new();  // cancels what waits for the page when the window goes
     std::map<int, Timer> timers_;
     int nextTimer_ = 1;
     WebKitWebContext* context_ = nullptr;  // the main view's, for further windows' views
@@ -2991,19 +3024,15 @@ public:
         if (window_) {
             // Closed without events (the App ending while it is open).
             g_signal_handlers_disconnect_by_data(window_, this);
-            if (webview_) {
-                g_signal_handlers_disconnect_by_data(webview_, this);
-                g_signal_handlers_disconnect_by_data(webkit_web_view_get_user_content_manager(webview_), this);
-                g_object_set_data(G_OBJECT(webview_), kBackendKey, nullptr);
-            }
+            UnhookView(webview_, this);
             GtkWindow* window = window_;
             window_ = nullptr;
-            webview_ = nullptr;
 #ifdef UNIAPI_GTK4
             gtk_window_destroy(window);
 #else
             gtk_widget_destroy(GTK_WIDGET(window));
 #endif
+            ReleaseView(webview_);
         }
 #ifndef UNIAPI_GTK4
         if (icon_) g_object_unref(icon_);
@@ -3053,12 +3082,12 @@ public:
         };
 
         GtkWidget* view = backend_.NewView();
-        webview_ = WEBKIT_WEB_VIEW(view);
+        webview_ = WEBKIT_WEB_VIEW(g_object_ref_sink(view));  // ours too, until ReleaseView
         NoPageCache(webview_);
         if (backend_.DevTools()) AllowDevTools(webview_);
         if (!backend_.ContextMenu()) LimitContextMenu(webview_);
         ApplyBackground(GTK_WIDGET(window_), webview_, ColorValue(options_.backgroundColor));
-        g_object_set_data(G_OBJECT(view), kBackendKey, static_cast<ViewHost*>(this));  // dies with the view
+        g_object_set_data(G_OBJECT(view), kBackendKey, static_cast<ViewHost*>(this));  // until UnhookView
         placement_.Attach(window_, webview_);
 
         WebKitUserContentManager* manager = webkit_web_view_get_user_content_manager(webview_);
@@ -3256,8 +3285,10 @@ public:
     bool IsVisible() const override { return !hidden_; }
 
     bool AskClose() {
-        if (closeAsked_ || closing_ || !window_) return true;
-        return !events_.onCloseRequested || events_.onCloseRequested(CloseReason::Window);
+        if (*closeAsked_ || closing_ || !window_) return true;
+        if (!events_.onCloseRequested) return true;
+        const std::shared_ptr<bool> asked = closeAsked_;  // close() in the handler: as the main window's
+        return events_.onCloseRequested(CloseReason::Window) || *asked;
     }
 
 #ifdef UNIAPI_GTK4
@@ -3283,7 +3314,7 @@ public:
 
     void Close() override {
         if (!window_ || closing_) return;
-        closeAsked_ = true;  // without asking (AskClose)
+        *closeAsked_ = true;  // without asking (AskClose)
         if (!gtk_widget_get_realized(GTK_WIDGET(window_))) {
             Destroy();  // never shown: gtk_window_close does nothing to it (see LinuxBackend::Quit)
             return;
@@ -3448,14 +3479,16 @@ private:
     void OnDestroyed() {
         closing_ = true;
         if (events_.onClosed) events_.onClosed();  // the core destroys this object later (posted)
+        UnhookView(webview_, this);
+        g_cancellable_cancel(cancellable_);  // what it still waits for from the page
 #ifdef UNIAPI_GTK4
-        offstage_.Leave(false);  // closed before it appeared; the view is gone already
+        offstage_.Leave(false);  // closed before it appeared; GTK has taken the view out already
 #endif
         sizeCheck_.Stop();
         placement_.Detach();
         underlay_.Detach();
-        webview_ = nullptr;
         window_ = nullptr;
+        ReleaseView(webview_);
     }
 
     LinuxBackend& backend_;
@@ -3471,7 +3504,7 @@ private:
     guint revealTimer_ = 0;
     bool hidden_ = options_.startHidden;  // hide(), startHidden: not shown until SetVisible
     bool everShown_ = false;
-    bool closeAsked_ = false;             // Close: closing without asking (AskClose)
+    std::shared_ptr<bool> closeAsked_ = std::make_shared<bool>(false);  // Close: closing without asking (AskClose)
     GtkPlacement placement_;
 #ifdef UNIAPI_GTK4
     GtkOffstage offstage_;  // not on screen until its page is drawn

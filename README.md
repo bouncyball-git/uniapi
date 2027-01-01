@@ -672,7 +672,8 @@ mixer.navigate("/mixer.html");
   closed (after `onClosed` returns), or the App ends; `app.windows()` lists the open ones.
 - `app.sender()`: inside an exposed function or event handler, the window whose page sent it
   (the further window when its page reached the app's function): a handler can answer only
-  its own window's page with it.
+  its own window's page with it. `nullptr` once that window has closed while the handler waited
+  (a dialog).
 - macOS: an `NSWindow` and web view sharing the main window's profile; owned windows open
   centred over the main window, and a modal one keeps clicks and keys from it until it closes.
 - Linux: a GTK window and web view in the main window's web context. GTK's dark title bar is

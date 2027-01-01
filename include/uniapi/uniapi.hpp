@@ -881,8 +881,9 @@ public:
     std::vector<Window*> windows() const;
     // The window whose page sent the call or event being handled now: inside an exposed
     // function or an on() handler while it runs (a further window's page reaching the app's
-    // handlers is that window, not the App); nullptr anywhere else. A Reply answered later
-    // doesn't need it: it goes back to the page that called.
+    // handlers is that window, not the App); nullptr anywhere else, and once that window has
+    // closed while the handler waited (a dialog). A Reply answered later doesn't need it: it
+    // goes back to the page that called.
     Window* sender() const;
 
     // --- Coroutines (C++20; include <uniapi/coro.hpp> for uniapi::Task) ---

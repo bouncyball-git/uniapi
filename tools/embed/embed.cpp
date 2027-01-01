@@ -345,24 +345,33 @@ bool Bundle(const std::string& esbuild, bool minify, const std::string& director
     std::error_code error;
     std::filesystem::create_directories(PathOf(stage), error);
     const std::string metafile = stage + ".bundles.json";
-    std::vector<std::string> args = {esbuild, "--bundle", "--format=esm"};
-    if (minify) args.push_back("--minify");
-    args.insert(args.end(), {"--charset=utf8", "--log-level=warning", "--outdir=" + stage, "--outbase=" + directory,
-                             "--metafile=" + metafile});
-    for (const std::string& entry : bundles) args.push_back(directory + "/" + entry);
-    const int code = Run(args);
-    if (code != 0) {
-        std::fprintf(stderr, "uniapi_embed_tool: esbuild failed (%d) bundling files under %s\n", code, directory.c_str());
-        return false;
-    }
-    // The metafile's paths are from the folder esbuild ran in, which is this program's.
     std::vector<std::string> inside;
     const std::filesystem::path here = std::filesystem::current_path(error);
-    for (const std::string& input : BundleInputs(metafile)) {
-        const std::filesystem::path path = PathOf(input);
-        inside.push_back(Canonical(path.is_absolute() ? path : here / path));
+    // The .mjs entries in a run of their own: esbuild names every script it writes .js, unless
+    // told otherwise for the whole run.
+    for (const bool modules : {false, true}) {
+        std::vector<std::string> args = {esbuild, "--bundle", "--format=esm"};
+        if (minify) args.push_back("--minify");
+        if (modules) args.push_back("--out-extension:.js=.mjs");
+        args.insert(args.end(), {"--charset=utf8", "--log-level=warning", "--outdir=" + stage, "--outbase=" + directory,
+                                 "--metafile=" + metafile});
+        const size_t options = args.size();
+        for (const std::string& entry : bundles) {
+            if (EndsWith(entry, ".mjs") == modules) args.push_back(directory + "/" + entry);
+        }
+        if (args.size() == options) continue;
+        const int code = Run(args);
+        if (code != 0) {
+            std::fprintf(stderr, "uniapi_embed_tool: esbuild failed (%d) bundling files under %s\n", code, directory.c_str());
+            return false;
+        }
+        // The metafile's paths are from the folder esbuild ran in, which is this program's.
+        for (const std::string& input : BundleInputs(metafile)) {
+            const std::filesystem::path path = PathOf(input);
+            inside.push_back(Canonical(path.is_absolute() ? path : here / path));
+        }
+        std::filesystem::remove(PathOf(metafile), error);
     }
-    std::filesystem::remove(PathOf(metafile), error);
     std::vector<std::string> kept;
     for (const std::string& path : paths) {
         const bool entry = std::find(bundles.begin(), bundles.end(), path) != bundles.end();

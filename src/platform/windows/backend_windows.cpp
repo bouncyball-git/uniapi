@@ -910,7 +910,13 @@ public:
         for (auto& entry : timers_) CloseHandle(entry.second.handle);
         *alive_ = false;  // WebView2 callbacks still pending must not touch this object
         // Every WebView2 object goes before COM shuts down on this thread (further windows are
-        // destroyed by the core first).
+        // destroyed by the core first), those held by functions still posted too.
+        std::vector<std::function<void()>> left;
+        {
+            std::lock_guard<std::mutex> lock(postMutex_);
+            left.swap(posted_);
+        }
+        left.clear();
         main_.reset();
         environment12_.Reset();
         environment_.Reset();

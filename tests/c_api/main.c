@@ -50,6 +50,8 @@ static int dom_overflow_big = -1;       /* uniapi_dom_overflowed after a too-big
 static int dom_overflow_small = -1;     /* ...and after commands that fit */
 static int connects, disconnects;       /* uniapi_on_connect / uniapi_on_disconnect calls */
 static char disconnected_page[64];
+static char* kept_json;            /* uniapi_shared_bytes taken before the reload, sent after it */
+static unsigned char* kept_data;
 static char* disk_file;                 /* written for uniapi_serve_directory; removed at the end */
 
 /* A 4 x 4 green PNG for uniapi_set_icon. */
@@ -450,6 +452,15 @@ static void on_bytes_info(void* user, int ok, const char* value, const uniapi_by
     next();
 }
 
+static void on_kept_bytes(void* user, int ok, const char* value, const uniapi_bytes* bytes) {
+    double size = 0;
+    (void)user;
+    (void)bytes;
+    check("uniapi_shared_bytes taken before the page reloaded, filled and sent after",
+          ok && uniapi_json_get_number(value, "/size", &size) && size == 5000, value);
+    next();
+}
+
 static void on_pong(void* user, const char* data, const uniapi_bytes* bytes) {
     double n = 0;
     (void)user;
@@ -786,6 +797,7 @@ static void next(void) {
     case 14:
         begin_step("Reloading the page");
         disconnects = 0;
+        kept_json = uniapi_shared_bytes(app, 5000, &kept_data);
         uniapi_navigate(app, "/index.html?reloaded=1");
         break; /* on_disconnect, then on_connect continues */
     case 15:
@@ -886,7 +898,14 @@ static void on_connect(void* user, const char* page) {
     check("uniapi_on_disconnect fires once when the page goes away",
           disconnects == 1 && strcmp(disconnected_page, "c-api") == 0, detail);
     check("the reloaded page connects again", strcmp(page, "c-api") == 0 && uniapi_connected(app) == 1, page);
-    next();
+    {
+        /* Filled only now, as a slow thread would: the memory is still there, and can be sent. */
+        char args[256];
+        if (kept_data) memset(kept_data, 9, 5000);
+        snprintf(args, sizeof args, "[%s]", kept_json ? kept_json : "null");
+        uniapi_free(kept_json);
+        uniapi_call(app, "jsBytesInfo", args, on_kept_bytes, NULL);
+    }
 }
 
 static void on_disconnect(void* user, const char* page) {

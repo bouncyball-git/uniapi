@@ -79,6 +79,7 @@ struct Watched {
     std::vector<std::string> disconnects;
     json report;
     bool closed = false;
+    uniapi::Size closing;  // its size, asked in onClosed
 
     void Watch(uniapi::Window& w, std::string name) {
         window = &w;
@@ -88,6 +89,8 @@ struct Watched {
         w.on("report", [this](const json& data) { report = data; });
         w.onClosed = [this] {
             closed = true;
+            closing = window->size();
+            window->emit("ping", 1);  // to a page that is going: nothing happens
             window = nullptr;  // destroyed once this returns
         };
     }
@@ -337,6 +340,8 @@ int main() {
         checks.Check("closed by the user: a call it hadn't answered fails (\"the page closed\"), onClosed, then it is gone",
                      ok && pendingError == "the page closed" && second.disconnects.size() == 2 && app.windows().size() == 1,
                      pendingError + " " + std::to_string(app.windows().size()));
+        checks.Check("in onClosed the window is still there to ask (its size)", second.closing.width > 0 && second.closing.height > 0,
+                     std::to_string(second.closing.width) + " x " + std::to_string(second.closing.height));
 
         // 8. A window that isn't owned: it closes with the app (checked after run()).
         uniapi::WindowOptions looseOptions = Options(std::string(kTitle) + ": not owned", keepOpen);

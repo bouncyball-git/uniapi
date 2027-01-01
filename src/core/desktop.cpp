@@ -13,7 +13,6 @@
 #include <uniapi/uniapi.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +33,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -249,50 +249,84 @@ bool HandOver(const std::wstring& pipe, const std::string& message) {
 
 class InstanceListener {
 public:
-    InstanceListener(std::wstring pipe, HANDLE first, LaunchHandler received)
-        : pipe_(std::move(pipe)), received_(std::move(received)) {
-        thread_ = std::thread([this, first] { Serve(first); });
+    InstanceListener(HANDLE pipe, LaunchHandler received)
+        : pipe_(pipe), received_(std::move(received)) {
+        thread_ = std::thread([this] { Serve(); });
     }
     ~InstanceListener() {
-        stop_ = true;
-        // Wakes ConnectNamedPipe: a client of its own, which the loop sees and leaves.
-        HANDLE wake = CreateFileW(pipe_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (wake != INVALID_HANDLE_VALUE) CloseHandle(wake);
+        SetEvent(stop_);  // ends any wait of the thread's
         if (thread_.joinable()) thread_.join();
+        CloseHandle(pipe_);
+        CloseHandle(done_);
+        CloseHandle(stop_);
     }
+    InstanceListener(const InstanceListener&) = delete;
+    InstanceListener& operator=(const InstanceListener&) = delete;
 
 private:
-    void Serve(HANDLE pipe) {
-        while (pipe != INVALID_HANDLE_VALUE) {
-            const bool connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
-            if (stop_) {
-                CloseHandle(pipe);
-                return;
-            }
-            if (connected) {
+    static constexpr DWORD kClientMs = 3000;  // for a client that connects and says nothing
+
+    // The end of a pipe operation just started (begun: what starting it returned). False: it
+    // failed, it took longer than `ms`, or the listener is to stop.
+    bool Finish(OVERLAPPED& operation, BOOL begun, DWORD ms, DWORD* bytes) {
+        *bytes = 0;
+        if (!begun && GetLastError() != ERROR_IO_PENDING) return false;
+        HANDLE waited[2] = {stop_, done_};
+        if (WaitForMultipleObjects(2, waited, FALSE, ms) != WAIT_OBJECT_0 + 1) {
+            CancelIoEx(pipe_, &operation);
+            GetOverlappedResult(pipe_, &operation, bytes, TRUE);  // (it uses our memory until then)
+            return false;
+        }
+        return GetOverlappedResult(pipe_, &operation, bytes, FALSE) != FALSE;
+    }
+    OVERLAPPED Operation() const {
+        OVERLAPPED operation = {};
+        operation.hEvent = done_;
+        return operation;
+    }
+    bool Connect() {
+        OVERLAPPED operation = Operation();
+        const BOOL begun = ConnectNamedPipe(pipe_, &operation);
+        if (!begun && GetLastError() == ERROR_PIPE_CONNECTED) return true;  // it was there first
+        DWORD none = 0;
+        return Finish(operation, begun, INFINITE, &none);
+    }
+    bool Read(char* chunk, DWORD size, DWORD* read) {
+        OVERLAPPED operation = Operation();
+        return Finish(operation, ReadFile(pipe_, chunk, size, nullptr, &operation), kClientMs, read) && *read > 0;
+    }
+    bool Write(const char* text, DWORD size) {
+        OVERLAPPED operation = Operation();
+        DWORD written = 0;
+        return Finish(operation, WriteFile(pipe_, text, size, nullptr, &operation), kClientMs, &written) && written == size;
+    }
+
+    void Serve() {
+        while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
+            if (Connect()) {
                 std::string line;
                 char chunk[4096];
                 DWORD read = 0;
-                while (line.find('\n') == std::string::npos && line.size() < (1 << 20)
-                       && ReadFile(pipe, chunk, sizeof chunk, &read, nullptr) && read > 0) {
+                while (line.find('\n') == std::string::npos && line.size() < (1 << 20) && Read(chunk, sizeof chunk, &read)) {
                     line.append(chunk, read);
                 }
                 std::vector<std::string> args;
                 std::string dir;
-                if (ParseLaunch(line.substr(0, line.find('\n')), args, dir)) {
-                    DWORD written = 0;
-                    WriteFile(pipe, "ok\n", 3, &written, nullptr);
-                    FlushFileBuffers(pipe);
+                if (ParseLaunch(line.substr(0, line.find('\n')), args, dir) && Write("ok\n", 3)) {
+                    Read(chunk, sizeof chunk, &read);  // until it closes: disconnecting drops what it hasn't read
                     received_(std::move(args), std::move(dir));
                 }
-                DisconnectNamedPipe(pipe);
+            } else {
+                WaitForSingleObject(stop_, 50);  // (a client already gone again; never a busy loop)
             }
+            DisconnectNamedPipe(pipe_);
         }
     }
 
-    std::wstring pipe_;
+    HANDLE pipe_;
+    HANDLE stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE done_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);  // the operation in progress ended
     LaunchHandler received_;
-    std::atomic<bool> stop_{false};
     std::thread thread_;
 };
 
@@ -305,7 +339,7 @@ InstanceHandle StartSingleInstance(const std::string& id, LaunchHandler received
         return nullptr;
     }
     // The first instance of this pipe: another app creating it meanwhile makes this fail.
-    HANDLE first = CreateNamedPipeW(pipe.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    HANDLE first = CreateNamedPipeW(pipe.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096,
                                     4096, 0, nullptr);
     if (first == INVALID_HANDLE_VALUE) {
@@ -316,7 +350,7 @@ InstanceHandle StartSingleInstance(const std::string& id, LaunchHandler received
         std::fprintf(stderr, "uniapi: single instance off: no pipe (error %lu)\n", GetLastError());
         return nullptr;
     }
-    return InstanceHandle(new InstanceListener(pipe, first, std::move(received)));
+    return InstanceHandle(new InstanceListener(first, std::move(received)));
 }
 
 #else
@@ -404,6 +438,26 @@ int NewSocket() {
     return fd;
 }
 
+// Held while an instance looks for a running one and starts listening, and while one that ends
+// removes its socket: two at once would each take the other's new socket for a stale one. A lock
+// on a file beside the socket, left there (removing it would undo it); the system drops the lock
+// of a process that dies.
+class SocketLock {
+public:
+    explicit SocketLock(const std::string& socket) : fd_(open((socket + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600)) {
+        while (fd_ >= 0 && flock(fd_, LOCK_EX) != 0 && errno == EINTR) {
+        }
+    }
+    ~SocketLock() {
+        if (fd_ >= 0) close(fd_);
+    }
+    SocketLock(const SocketLock&) = delete;
+    SocketLock& operator=(const SocketLock&) = delete;
+
+private:
+    int fd_;
+};
+
 // Gives the running instance this launch; false if none answers.
 bool HandOver(const std::string& path, const std::string& message) {
     const int fd = NewSocket();
@@ -422,6 +476,7 @@ class InstanceListener {
 public:
     InstanceListener(std::string path, int fd, LaunchHandler received)
         : path_(std::move(path)), fd_(fd), received_(std::move(received)) {
+        if (lstat(path_.c_str(), &socket_) != 0) socket_ = {};
         if (pipe(wake_) == 0) {
             fcntl(wake_[0], F_SETFD, FD_CLOEXEC);
             fcntl(wake_[1], F_SETFD, FD_CLOEXEC);
@@ -434,8 +489,12 @@ public:
             (void)!write(wake_[1], &stop, 1);
         }
         if (thread_.joinable()) thread_.join();
-        close(fd_);
-        unlink(path_.c_str());
+        close(fd_);  // before the lock: a launch waiting for an answer goes on at once
+        {
+            const SocketLock lock(path_);
+            struct stat now = {};  // ours still, not that of an instance started since
+            if (lstat(path_.c_str(), &now) == 0 && now.st_ino == socket_.st_ino && now.st_dev == socket_.st_dev) unlink(path_.c_str());
+        }
         if (wake_[0] >= 0) close(wake_[0]);
         if (wake_[1] >= 0) close(wake_[1]);
     }
@@ -464,6 +523,7 @@ private:
     }
 
     std::string path_;
+    struct stat socket_ = {};  // the socket's file
     int fd_;
     int wake_[2] = {-1, -1};
     LaunchHandler received_;
@@ -479,6 +539,7 @@ InstanceHandle StartSingleInstance(const std::string& id, LaunchHandler received
         return nullptr;
     }
     const std::string message = LaunchMessage();
+    const SocketLock lock(path);
     if (HandOver(path, message)) {
         handedOver = true;
         return nullptr;

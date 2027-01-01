@@ -82,6 +82,23 @@ has("${script}" "the part is in the bundle" holds)
 has("${script}" "greeting" readable)
 check("the bundle that is not minified keeps its names" "holds;AND;readable")
 
+# An entry that is a .mjs: its bundle keeps that name, and its import goes into it.
+file(WRITE "${WORK}/modules.list" "index.html\njs/main.js\njs/module.mjs\njs/part.js\n")
+execute_process(COMMAND "${TOOL}" embed_test "${web}" "${WORK}/modules.list" "${WORK}/modules.cpp" --minify "${ESBUILD}"
+                        --bundle js/main.js --bundle js/module.mjs
+                RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+check("the tool bundles a .mjs beside a .js (${result}) ${error}" "result;EQUAL;0")
+file(READ "${WORK}/modules.cpp" generated)
+has("${generated}" "{\"js/module.mjs\"" listed)
+has("${generated}" "{\"js/part.js\"" part)
+set(script "")
+if(EXISTS "${WORK}/modules.cpp.min/js/module.mjs")
+    file(READ "${WORK}/modules.cpp.min/js/module.mjs" script)
+endif()
+has("${script}" "the part is in the bundle" holds)
+has("${script}" "import" imports)
+check("the .mjs entry is its bundle, its import inside it" "listed;AND;holds;AND;NOT;imports;AND;NOT;part")
+
 # What it refuses.
 execute_process(COMMAND "${TOOL}" embed_test "${web}" "${WORK}/web.list" "${WORK}/no.cpp" --bundle js/main.js
                 RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)

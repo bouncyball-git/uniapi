@@ -208,9 +208,10 @@ char* uniapi_bytes_json(const void* data, size_t size);
 /* Binary data for the page without a copy (SharedBytes in uniapi.hpp): `size` bytes at *data,
  * in the main window's shared memory where its page has some (else memory of its own), and the
  * JSON standing for them, as uniapi_bytes_json's (free it; send it once, within a minute). Fill
- * the bytes, on any thread, before sending the JSON; once sent don't write them again: the
- * page's Uint8Array is that memory. UI thread only; NULL if the memory can't be had. Size 0:
- * an empty value, *data NULL. uniapi_window_shared_bytes for another window's page. */
+ * the bytes, on any thread, before sending the JSON (the page may reload meanwhile); once sent
+ * don't write them again: the page's Uint8Array is that memory. UI thread only; NULL if the
+ * memory can't be had. Size 0: an empty value, *data NULL. uniapi_window_shared_bytes for
+ * another window's page. */
 char* uniapi_shared_bytes(uniapi_app* app, size_t size, unsigned char** data);
 /* The main window's transfer pool now (TransferPool in uniapi.hpp): its shared regions and their
  * size, the free ones, and the handouts its page holds. All zero without shared memory. UI
@@ -448,7 +449,8 @@ uniapi_window* uniapi_main_window(uniapi_app* app);
 int uniapi_windows(const uniapi_app* app, uniapi_window** out, int max);
 /* The window whose page sent the call or event being handled now: inside a uniapi_handler or a
  * uniapi_event_handler while it runs (a further window's page reaching the app's handlers is that
- * window; the main one's: uniapi_main_window(app)). NULL anywhere else. A reply answered later
+ * window; the main one's: uniapi_main_window(app)). NULL anywhere else, and once that window has
+ * closed while the handler waited (a dialog). A reply answered later
  * doesn't need it: it goes back to the page that called. */
 uniapi_window* uniapi_sender(const uniapi_app* app);
 /* As its close button, without asking its close handler; the main one: the app. */

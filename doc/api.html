@@ -1579,7 +1579,7 @@ struct WebEngine { std::string name, version, variant; };</pre>
             <pre class="sig"><span class="ret">Window&amp;</span> App::openWindow(WindowOptions options = {});
 <span class="ret">std::vector&lt;Window*&gt;</span> App::windows() const;
 <span class="ret">Window*</span> App::sender() const;</pre>
-            <div class="desc"><p>Opens a further window (before <code>run()</code>: with the main window); <code>navigate()</code> it to its page. Throws <code>std::runtime_error</code> where the platform can't open more windows. <code>windows()</code> lists the further windows open now. <code>sender()</code>: inside an exposed function or an <code>on()</code> handler while it runs, the window whose page sent the call or event (a further window when its page reached the app's function), <code>nullptr</code> elsewhere.</p></div>
+            <div class="desc"><p>Opens a further window (before <code>run()</code>: with the main window); <code>navigate()</code> it to its page. Throws <code>std::runtime_error</code> where the platform can't open more windows. <code>windows()</code> lists the further windows open now. <code>sender()</code>: inside an exposed function or an <code>on()</code> handler while it runs, the window whose page sent the call or event (a further window when its page reached the app's function), <code>nullptr</code> elsewhere, and once that window has closed while the handler waited (a dialog).</p></div>
         </div>
         <div class="entry">
             <pre class="sig">struct WindowOptions {

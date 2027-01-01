@@ -28,6 +28,7 @@
 extern char** environ;
 #endif
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,7 @@ extern char** environ;
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <thread>
 #include <vector>
 
 UNIAPI_ASSETS(desktop_web);
@@ -238,6 +240,14 @@ int main() {
         options.singleInstance = arguments[1];
         uniapi::App app(options);
         std::printf("desktop: the second launch wasn't handed over\n");
+        return 3;
+    }
+    // One of several launches at the same moment: the first stays a while, for the others to find.
+    if (arguments.size() == 2 && arguments[0] == "--one-of-many") {
+        uniapi::AppOptions options;
+        options.singleInstance = arguments[1];
+        uniapi::App app(options);
+        std::this_thread::sleep_for(3s);
         return 3;
     }
     bool keepOpen = true;
@@ -517,6 +527,24 @@ int main() {
                          && launchArgs[0] == std::vector<std::string>(second.begin() + 1, second.end())
                          && launchDirs[0] == here && std::chrono::steady_clock::now() - start < 10s,
                      "exit " + std::to_string(code) + ", " + (handed ? Join(launchArgs[0]) + " in " + launchDirs[0] : "not handed"));
+
+        // 5. Many launches at the same moment, none running: one stays, the others hand over to it.
+        co_await uniapi::switchToBackground();
+        std::atomic<int> stayed{0}, ended{0};
+        {
+            std::vector<std::thread> launches;
+            for (int i = 0; i < 8; ++i) {
+                launches.emplace_back([&] {
+                    const int result = Run({uniapi::executablePath(), "--one-of-many", instanceId + "-many"});
+                    if (result == 3) ++stayed;
+                    if (result == 0) ++ended;
+                });
+            }
+            for (std::thread& launch : launches) launch.join();
+        }
+        co_await app.switchToUi();
+        checks.Check("of eight launches at the same moment one stays, the others hand over to it", stayed == 1 && ended == 7,
+                     std::to_string(stayed) + " stayed, " + std::to_string(ended) + " handed over");
 
         std::printf("\ndesktop: %d passed, %d failed\n", checks.passed, checks.failed);
         std::fflush(stdout);

@@ -105,6 +105,7 @@
 #include "core/backend.hpp"
 #include "core/desktop.hpp"
 #include "core/ending.hpp"
+#include "core/kept_bytes.hpp"
 #include "core/placement.hpp"
 #include "core/library_files.hpp"
 
@@ -335,9 +336,11 @@ BytesRegistry& Registry() {
 // JavaScript numbers can't hold 64 bits. Data nobody takes (the page went away, or JSON built
 // but never sent) is dropped when the page ends; entries older than a minute are also pruned
 // whenever new data is added. Values leave it outside the lock, as BytesRegistry's.
+// kept: the C API's shared bytes, which C fills while this is all that holds them: they outlive
+// the page, until they are sent, or the minute is over.
 class Downloads {
 public:
-    std::string Add(Bytes data) {
+    std::string Add(Bytes data, bool kept = false) {
         std::vector<Entry> pruned;
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now = std::chrono::steady_clock::now();
@@ -356,7 +359,7 @@ public:
                           static_cast<unsigned long long>(random_()));
             token = text;
         } while (entries_.count(token));
-        entries_.emplace(token, Entry{std::move(data), now});
+        entries_.emplace(token, Entry{std::move(data), now, kept});
         return token;  // (the lock goes before `pruned`)
     }
     std::optional<Bytes> Take(const std::string& token) {
@@ -371,16 +374,24 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return entries_.empty();
     }
-    void Clear() {
-        std::unordered_map<std::string, Entry> gone;
+    void Clear(bool keptToo = false) {
+        std::vector<Entry> gone;
         std::lock_guard<std::mutex> lock(mutex_);
-        gone.swap(entries_);
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->second.kept && !keptToo) {
+                ++it;
+                continue;
+            }
+            gone.push_back(std::move(it->second));
+            it = entries_.erase(it);
+        }
     }
 
 private:
     struct Entry {
         Bytes data;
         std::chrono::steady_clock::time_point created;
+        bool kept = false;
     };
     std::mutex mutex_;
     std::mt19937_64 random_{std::random_device{}()};
@@ -498,6 +509,10 @@ const std::vector<uint8_t>& Bytes::vector() const {
 
 void to_json(json& value, const Bytes& bytes) {
     value = json{{kDownloadKey, DownloadRegistry().Add(bytes)}};
+}
+
+json detail::KeptUntilSent(const Bytes& bytes) {
+    return json{{kDownloadKey, DownloadRegistry().Add(bytes, true)}};
 }
 
 void from_json(const json& value, Bytes& bytes) {
@@ -905,6 +920,24 @@ struct Window::Impl : std::enable_shared_from_this<Window::Impl> {
 };
 
 struct App::Impl {
+    // App::sender() while a page's call or event is handled. Nested: a handler that waits (a
+    // dialog's message loop) may handle another page's; a window that closes meanwhile is taken
+    // out of them (Gone).
+    struct SenderScope {
+        App::Impl& app;
+        Window* window;
+        SenderScope* const outer;
+        SenderScope(App::Impl& program, Window* from) : app(program), window(from), outer(program.senders) { app.senders = this; }
+        ~SenderScope() { app.senders = outer; }
+        SenderScope(const SenderScope&) = delete;
+        SenderScope& operator=(const SenderScope&) = delete;
+        static void Gone(App::Impl& program, const Window* window) {
+            for (SenderScope* scope = program.senders; scope; scope = scope->outer) {
+                if (scope->window == window) scope->window = nullptr;
+            }
+        }
+    };
+
     App* owner = nullptr;
     AppOptions options;
     std::unique_ptr<detail::Backend> backend;
@@ -920,7 +953,7 @@ struct App::Impl {
     uint64_t nextStreamId = 1;
     uint64_t nextSession = 1;   // page connections, across every window
     Window::Impl* main = nullptr;
-    Window* sender = nullptr;  // App::sender(): whose page's call or event is being handled
+    SenderScope* senders = nullptr;  // App::sender(): the calls and events being handled, innermost first
     std::unique_ptr<detail::BackendWindow> mainWindow;  // the main window as a BackendWindow
     std::vector<std::unique_ptr<Window>> windows;       // further windows, until they close
     detail::InstanceHandle instance;  // singleInstance: listening for later launches
@@ -1679,6 +1712,7 @@ Window::~Window() {
     // Its streams first: their shared regions are web view objects, released here on the UI
     // thread while the backend is up; then a further window's own window (closed without events).
     Impl& impl = *impl_;
+    App::Impl::SenderScope::Gone(*impl.app, this);
     impl.LeaveStreams();
     impl.dom = nullptr;
     impl.streams.clear();
@@ -2137,7 +2171,9 @@ App::~App() {
     main.LeaveStreams();
     main.dom = nullptr;
     main.streams.clear();
+    main.sinks.clear();
     main.DropTransfers();
+    DownloadRegistry().Clear(true);
     main.window = nullptr;
     main.pageState = Window::Impl::PageState::None;
     std::lock_guard<std::mutex> lock(program.backendMutex);
@@ -2190,7 +2226,7 @@ Window& App::openWindow(WindowOptions options) {
 
 Window* App::sender() const {
     UiOnly(app_.get(), "App::sender");
-    return app_->sender;
+    return app_->senders ? app_->senders->window : nullptr;
 }
 
 bool App::onUiThread() const { return OnUiThread(*app_); }
@@ -2676,17 +2712,6 @@ std::string Window::Impl::Refusal(std::string_view name) {
     return (file.empty() ? std::string("this page") : Dump(file)) + " may not call " + Dump(std::string(name.substr(0, 200)));
 }
 
-// App::sender() while a page's call or event is handled (nested: a handler that runs a nested
-// message loop, a dialog, may handle another page's).
-struct SenderScope {
-    App::Impl& app;
-    Window* saved;
-    SenderScope(App::Impl& program, Window* window) : app(program), saved(program.sender) { app.sender = window; }
-    ~SenderScope() { app.sender = saved; }
-    SenderScope(const SenderScope&) = delete;
-    SenderScope& operator=(const SenderScope&) = delete;
-};
-
 // Called from the platform's message callback (COM, GTK): nothing may throw out of it, neither
 // a malformed message (json's value() throws on a field of the wrong type) nor user code.
 void Window::Impl::OnMessage(const std::string& text) {
@@ -2750,7 +2775,7 @@ void Window::Impl::Dispatch(const std::string& text) {
         if (message.value("regions", false) && !TakeRegions(data, bytes.tokens)) return;
         if (!May(message.value("name", "")) || !found) return;
         auto handler = *found;
-        SenderScope scope(*app, owner);
+        App::Impl::SenderScope scope(*app, owner);
         if (handler) handler(data);
     } else if (type == "put") {
         Sink::Impl* sink = PageSink(message.value("sink", ""));
@@ -2811,7 +2836,7 @@ void Window::Impl::HandleCall(const json& message) {
         return;
     }
     Handler handler = *found;  // cheap: expose() keeps the function in a shared_ptr
-    SenderScope scope(*app, owner);
+    App::Impl::SenderScope scope(*app, owner);
     try {
         handler(args, reply);
     } catch (const std::exception& e) {

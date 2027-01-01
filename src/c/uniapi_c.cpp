@@ -7,6 +7,7 @@
 // wrappers around C callbacks run inside the library, which catches what they throw.
 
 #include "c_internal.hpp"
+#include "core/kept_bytes.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -424,11 +425,12 @@ char* uniapi_bytes_json(const void* data, size_t size) {
 }
 
 namespace {
-// The placeholder keeps the memory until it is sent (or pruned after a minute).
+// The placeholder keeps the memory until it is sent (or pruned after a minute), whatever the
+// page does meanwhile.
 char* SharedBytesJson(uniapi::Window& window, size_t size, unsigned char** data) {
     if (data) *data = nullptr;
     const uniapi::SharedBytes bytes = window.sharedBytes(size);
-    char* text = Dup(Text(json(bytes)));
+    char* text = Dup(Text(uniapi::detail::KeptUntilSent(bytes)));
     if (data) *data = bytes.data();
     return text;
 }
