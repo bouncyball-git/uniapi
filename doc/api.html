@@ -1580,7 +1580,7 @@ struct WebEngine { std::string name, version, variant; };</pre>
             <pre class="sig"><span class="ret">Window&amp;</span> App::openWindow(WindowOptions options = {});
 <span class="ret">std::vector&lt;Window*&gt;</span> App::windows() const;
 <span class="ret">Window*</span> App::sender() const;</pre>
-            <div class="desc"><p>Opens a further window (before <code>run()</code>: with the main window); <code>navigate()</code> it to its page. Throws <code>std::runtime_error</code> where the platform can't open more windows. <code>windows()</code> lists the further windows open now. <code>sender()</code>: inside an exposed function or an <code>on()</code> handler while it runs, the window whose page sent the call or event (a further window when its page reached the app's function), <code>nullptr</code> elsewhere, and once that window has closed while the handler waited (a dialog).</p></div>
+            <div class="desc"><p>Opens a further window (before <code>run()</code>: with the main window); <code>navigate()</code> it to its page. Throws <code>std::runtime_error</code> when the system can't make the window. <code>windows()</code> lists the further windows open now. <code>sender()</code>: inside an exposed function or an <code>on()</code> handler while it runs, the window whose page sent the call or event (a further window when its page reached the app's function), <code>nullptr</code> elsewhere, and once that window has closed while the handler waited (a dialog).</p></div>
         </div>
         <div class="entry">
             <pre class="sig">struct WindowOptions {
@@ -2151,7 +2151,7 @@ int main(void) {
                 <tr><td class="k">Post(fn) · OnUiThread()</td><td>Thread-safe queue onto the UI thread; whether the caller is on it</td></tr>
                 <tr><td class="k">AddTimer · RemoveTimer</td><td>Repeating timers on the UI thread</td></tr>
                 <tr><td class="k">SaveFileDialog · OpenFileDialog</td><td>The modal dialogs</td></tr>
-                <tr><td class="k">OpenWindow(options, events)</td><td>A further window (<code>BackendWindow</code>, with the window's members below), or null where the platform can't</td></tr>
+                <tr><td class="k">OpenWindow(options, events)</td><td>A further window (<code>BackendWindow</code>, with the window's members below), or null when the system can't make it</td></tr>
                 <tr><td class="k">ClipboardText(done) · SetClipboardText(text)</td><td>The clipboard's text, answered on the UI thread (maybe later); set: false if refused</td></tr>
                 <tr><td class="k">Notify(notification, done)</td><td>A system notification; <code>done("")</code> once the system has it, or why not</td></tr>
                 <tr><td class="k">Engine()</td><td>The web engine's name and version</td></tr>

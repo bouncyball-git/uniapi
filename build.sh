@@ -88,7 +88,7 @@ build_dir=""
 named=0  # --gtk or --build-dir given: clean deletes only that build's folder
 yes=0
 
-usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '6,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 for arg in "$@"; do
     case "$arg" in

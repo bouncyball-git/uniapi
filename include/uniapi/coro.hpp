@@ -236,6 +236,11 @@ struct task_traits<Task<T>> : std::true_type {
 
 // co_await uniapi::switchToBackground(): continues on a new background thread. Use the App
 // again only after co_await app.switchToUi().
+//
+// ThreadSanitizer reports a data race on the coroutine's frame here with GCC 16 (seen with 16.2;
+// not with Clang): after await_suspend GCC's own code for the caller still counts down a plain
+// counter in the frame, as the coroutine does when it ends. Both at the same instant could leave
+// a frame unfreed or free it twice; a new thread doesn't get to the coroutine's end that soon.
 inline auto switchToBackground() {
     struct Awaiter {
         bool await_ready() const noexcept { return false; }

@@ -259,7 +259,7 @@ std::string BrowserArguments(const AppOptions& options) {
         if (end == std::string::npos) end = arguments.size();
         arguments.insert(end, (end > at + key.size() ? "," : "") + feature);
     } else {
-        arguments += (arguments.empty() ? "" : " ") + key + feature;
+        arguments += " " + key + feature;
     }
     return arguments;
 }
@@ -1513,12 +1513,8 @@ private:
         // AppOptions::browserArguments: extra Chromium switches. (WebView2 ignores the
         // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS environment variable on current runtimes;
         // the options object always works.)
-        const std::string arguments = BrowserArguments(options_);
-        ComPtr<CoreWebView2EnvironmentOptions> environmentOptions;
-        if (!arguments.empty()) {
-            environmentOptions = Make<CoreWebView2EnvironmentOptions>();
-            environmentOptions->put_AdditionalBrowserArguments(Wide(arguments).c_str());
-        }
+        ComPtr<CoreWebView2EnvironmentOptions> environmentOptions = Make<CoreWebView2EnvironmentOptions>();
+        environmentOptions->put_AdditionalBrowserArguments(Wide(BrowserArguments(options_)).c_str());
         HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
             nullptr, dataDirectory.empty() ? nullptr : dataDirectory.c_str(), environmentOptions.Get(),
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
@@ -2037,15 +2033,18 @@ LRESULT WebWindow::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_APP_NOTICE:
         if (setup_.main) backend_.NoticeEvent(lParam, events_);
         return 0;
-    case WM_CLOSE:
+    case WM_CLOSE: {
         // The close button, Alt+F4 and the taskbar's Close ask; Close (closeAsked_) doesn't.
+        const std::shared_ptr<bool> alive = alive_;
         if (!closeAsked_ && events_.onCloseRequested && !events_.onCloseRequested(CloseReason::Window)) {
             return 0;  // kept open
         }
+        if (!*alive) return 0;  // closed meanwhile (the handler ran a dialog's loop)
         // A dialog gives its owner input back before it goes, so Windows activates the owner
         // (not some other app's window) next.
         HoldOwner(false);
         break;  // DefWindowProc destroys it
+    }
     case WM_DESTROY: {
         HoldOwner(false);
         const bool silent = silent_;

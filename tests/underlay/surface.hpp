@@ -12,7 +12,6 @@
 
 struct Rgb {
     int r = 0, g = 0, b = 0;
-    bool operator==(const Rgb& o) const { return r == o.r && g == o.g && b == o.b; }
 };
 
 class Surface {

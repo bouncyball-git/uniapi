@@ -99,7 +99,7 @@ struct Bounds {
 // Where a navigation goes: the app's own pages (and about:, data:, blob:, javascript:), a file
 // (never: a file dropped on a page that doesn't take it would replace the page), or outside.
 enum class Destination { App, File, Outside };
-Destination DestinationOf(const std::string& origin, const std::string& url);  // app.cpp
+Destination DestinationOf(const std::string& origin, const std::string& url);  // desktop.cpp
 
 // A dialog's whole list of file types: filterName/filterPattern's first, then more; those
 // without a pattern are left out. A name or pattern never holds a line break. (desktop.cpp)

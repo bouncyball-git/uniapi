@@ -876,7 +876,7 @@ public:
     // Opens a window with its own page (navigate() it), connected to C++ as the main window's:
     // expose, on, call, emit, streams and its own onConnect. Before run(), it opens with the
     // main window. The App owns it: it lives until it has closed (see Window::onClosed), or the
-    // App ends.
+    // App ends. Throws std::runtime_error when the system can't make the window.
     Window& openWindow(WindowOptions options = {});
     // The further windows open now (not the main window).
     std::vector<Window*> windows() const;

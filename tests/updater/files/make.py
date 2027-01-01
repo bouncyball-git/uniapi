@@ -5,7 +5,8 @@
 """Makes the files beside it: releases and archives the updater must take or refuse.
 
 Written without uniapi's code (the signatures come from Python's cryptography), so that the
-updater is held to the format and not to itself. Only needed to change them: python3 make.py. expect.json says what each file must give: "" (taken) or a part of the error."""
+updater is held to the format and not to itself. Only needed to change them: python3
+make.py. expect.json says what each file must give: "" (taken) or a part of the error."""
 import base64, io, json, pathlib, struct, zipfile
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat

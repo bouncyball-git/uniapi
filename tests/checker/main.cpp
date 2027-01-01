@@ -113,7 +113,7 @@ int main() {
                 reply.resolve({{"cancelled", true}});
                 return;
             }
-            std::ifstream in(picked[0], std::ios::binary);
+            std::ifstream in(std::filesystem::u8path(picked[0]), std::ios::binary);
             std::vector<unsigned char> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             reply.resolve({{"path", picked[0]}, {"bytes", png.size()}, {"setIcon", app.setIcon(png.data(), png.size())}});
         });

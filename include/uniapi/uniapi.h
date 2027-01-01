@@ -450,8 +450,8 @@ int uniapi_windows(const uniapi_app* app, uniapi_window** out, int max);
 /* The window whose page sent the call or event being handled now: inside a uniapi_handler or a
  * uniapi_event_handler while it runs (a further window's page reaching the app's handlers is that
  * window; the main one's: uniapi_main_window(app)). NULL anywhere else, and once that window has
- * closed while the handler waited (a dialog). A reply answered later
- * doesn't need it: it goes back to the page that called. */
+ * closed while the handler waited (a dialog). A reply answered later doesn't need it: it goes back
+ * to the page that called. */
 uniapi_window* uniapi_sender(const uniapi_app* app);
 /* As its close button, without asking its close handler; the main one: the app. */
 void uniapi_window_close(uniapi_window* window);

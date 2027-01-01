@@ -36,11 +36,10 @@ using namespace std::chrono_literals;
 struct Test {
     uniapi::App& app;
     bool keepOpen;
-    std::filesystem::path folder;  // served from disk
     int passed = 0, failed = 0;
-    std::string lines;
+    std::string lines = {};
     int connects = 0;       // the main window's pages
-    std::string connected;  // the latest's title
+    std::string connected = {};  // the latest's title
     int events = 0, dataEvents = 0, puts = 0, dataPuts = 0;
 
     void Check(const std::string& name, bool ok, const std::string& detail = {}) {
@@ -294,8 +293,9 @@ int main() {
         options.sharedMemory = shared;
         uniapi::App app(options);
         app.serve(permissions_web);
-        app.serveDirectory(folder.string());
-        Test test{app, keepOpen, folder};
+        const auto served = folder.u8string();  // (char8_t in C++20)
+        app.serveDirectory(std::string(served.begin(), served.end()));
+        Test test{app, keepOpen};
         for (const char* name : {"secret", "open", "own", "data", "data.load"}) {
             app.expose(name, [name = std::string(name)] { return name; });
         }

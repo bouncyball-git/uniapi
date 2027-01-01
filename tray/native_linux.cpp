@@ -103,6 +103,14 @@ GDBusNodeInfo* MenuInfo() {
     return info;
 }
 
+// The text, its bytes that aren't UTF-8 replaced: D-Bus takes nothing else.
+std::string Utf8(const std::string& text) {
+    char* valid = g_utf8_make_valid(text.c_str(), gssize(text.size()));
+    std::string result = valid;
+    g_free(valid);
+    return result;
+}
+
 std::string ProgramName() {
     char path[4096];
     const ssize_t length = readlink("/proc/self/exe", path, sizeof path - 1);
@@ -138,7 +146,7 @@ public:
         }
         g_dbus_connection_set_exit_on_close(bus_, FALSE);
         static int next = 1;
-        id_ = ProgramName();  // the app id, as the window's and its .desktop file's
+        id_ = Utf8(ProgramName());  // the app id, as the window's and its .desktop file's
         busName_ = "org.kde.StatusNotifierItem-" + std::to_string(getpid()) + "-" + std::to_string(next++);
         static const GDBusInterfaceVTable itemVtable = {&SniNative::ItemMethod, &SniNative::ItemProperty, nullptr, {}};
         static const GDBusInterfaceVTable menuVtable = {&SniNative::MenuMethod, &SniNative::MenuProperty, nullptr, {}};
@@ -209,7 +217,7 @@ public:
     }
 
     void SetTooltip(const std::string& text) override {
-        tooltip_ = text;
+        tooltip_ = Utf8(text);
         if (!bus_) return;
         Emit(kItemPath, kItemInterface, "NewToolTip", nullptr);
         Emit(kItemPath, kItemInterface, "NewTitle", nullptr);
@@ -218,7 +226,8 @@ public:
     void SetClickOpensMenu(bool on) override { itemIsMenu_ = on; }
 
     void SetMenu(const std::vector<std::string>& labels, const std::vector<int>& flags) override {
-        labels_ = labels;
+        labels_.clear();
+        for (const std::string& label : labels) labels_.push_back(Utf8(label));
         flags_ = flags;
         ++revision_;
         if (bus_) Emit(kMenuPath, kMenuInterface, "LayoutUpdated", g_variant_new("(ui)", revision_, 0));

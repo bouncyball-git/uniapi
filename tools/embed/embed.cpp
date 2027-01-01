@@ -456,7 +456,11 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> paths;
     {
-        std::ifstream list(listPath);
+        std::ifstream list(PathOf(listPath));
+        if (!list) {
+            std::fprintf(stderr, "uniapi_embed_tool: can't read %s\n", listPath.c_str());
+            return 1;
+        }
         std::string line;
         while (std::getline(list, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();

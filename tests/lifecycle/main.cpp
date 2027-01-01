@@ -374,7 +374,7 @@ int main() {
         const bool mac = false;
         const char* note = "Closing the window ends the test.";
 #endif
-        app.onCloseRequested = [&app, mac](uniapi::CloseReason reason) {
+        app.onCloseRequested = [&app](uniapi::CloseReason reason) {
             if (mac && reason == uniapi::CloseReason::Window) {
                 app.hide();
                 return false;

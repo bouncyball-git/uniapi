@@ -853,7 +853,7 @@ public:
     }
 
     // The desktop's screens (GDK's monitors), the one the window is on marked current. GTK 4:
-    // no primary monitor; GTK 3: whole scales only. None before GTK has started (run()).
+    // no primary monitor; GTK 3: whole scales only. None when GTK couldn't start (no display).
     std::vector<Screen> Screens() const {
         std::vector<Screen> screens;
         GdkDisplay* display = gtkStarted ? gdk_display_get_default() : nullptr;
@@ -963,8 +963,10 @@ public:
         ApplyState();
     }
 
+#ifdef UNIAPI_GTK4
     // Minimised or maximised asked for before the window was shown.
     bool OpensInState() const { return statePending_ && state_ != WindowState::Normal; }
+#endif
 
     // A state asked for before the window was shown, for a window shown now (made, not hidden).
     void ApplyPending() {
@@ -1184,17 +1186,20 @@ private:
 
     GtkWindow* window_ = nullptr;
     WebKitWebView* view_ = nullptr;
+    WindowState state_ = WindowState::Normal;  // the state asked for last
+    bool statePending_ = false;                // asked for while hidden: taken when shown
+    bool remapping_ = false;  // GTK 4 on Wayland: put back on screen, until its surface is laid out
+    guint remapIdle_ = 0;
+#ifdef UNIAPI_GTK4
+    bool minAsked_ = false, minSeen_ = false;  // on Wayland: minimize() asked, then seen
+#else
     bool hasPosition_ = false;  // setPosition before the window existed: where it opens
     int x_ = 0, y_ = 0;
     bool center_ = false;
-    WindowState state_ = WindowState::Normal;  // the state asked for last
-    bool statePending_ = false;                // asked for while hidden: taken when shown
     bool onTop_ = false;
-    bool remapping_ = false;  // GTK 4 on Wayland: put back on screen, until its surface is laid out
-    guint remapIdle_ = 0;
-    bool minAsked_ = false, minSeen_ = false;  // GTK 4 on Wayland: minimize() asked, then seen
-    Rect normal_, previous_;                   // GTK 3: the size and place while normal, and before
+    Rect normal_, previous_;  // the size and place while normal, and before
     bool hasNormal_ = false, hasPrevious_ = false;
+#endif
 };
 
 #ifdef UNIAPI_GTK4
@@ -1408,7 +1413,9 @@ public:
         if (widget_) Build();
     }
 
+#ifdef UNIAPI_GTK4
     bool HasWidget() const { return widget_ != nullptr; }
+#endif
 
     // A GtkWidget* (any other object is refused), or nullptr to take it away.
     bool Set(void* native) {
@@ -1542,6 +1549,7 @@ private:
         const int scale = gtk_widget_get_scale_factor(overlay_);
         const int width = gtk_widget_get_allocated_width(overlay_) * scale;
         const int height = gtk_widget_get_allocated_height(overlay_) * scale;
+        if (width <= scale && height <= scale) return;  // 1×1: not laid out yet
 #endif
         if (width <= 0 || height <= 0 || (width == lastWidth_ && height == lastHeight_)) return;
         lastWidth_ = width;
@@ -1601,8 +1609,8 @@ void ReportDrop(const BackendEvents& events, std::vector<std::string> paths, int
 // folder (/run/user/N/doc/...), slower to read than the files themselves. GTK's file list only
 // when there is no uri list, or it holds no local files (a sandboxed source: the portal it is).
 struct FileDrop {
-    GWeakRef view;  // reported only if it is still there (the window may close meanwhile; its host goes with it)
-    const BackendEvents* events;
+    GWeakRef view;                // the window may close meanwhile: reported only if the view is still there
+    const BackendEvents* events;  // and still its host's (kBackendKey), which these belong to
     GdkDrop* drop;
     int x, y;
 
@@ -1687,7 +1695,7 @@ struct FileDrop {
     void Finish(std::vector<std::string> paths) {
         gdk_drop_finish(drop, paths.empty() ? GdkDragAction(0) : GDK_ACTION_COPY);
         if (GObject* alive = static_cast<GObject*>(g_weak_ref_get(&view))) {
-            ReportDrop(*events, std::move(paths), x, y);
+            if (g_object_get_data(alive, kBackendKey)) ReportDrop(*events, std::move(paths), x, y);
             g_object_unref(alive);
         }
         g_weak_ref_clear(&view);
@@ -2271,8 +2279,7 @@ public:
         HidePage(GTK_WIDGET(window_), GTK_WIDGET(webview_));
         placement_.Show(options_.activate);
     }
-#endif
-
+#else
     // Hides the page until it has drawn again, as when the window opened: for a window started
     // hidden whose page was revealed while it was off screen (by the timeout, or app.show())
     // but hasn't been drawn there.
@@ -2281,6 +2288,7 @@ public:
         invisible_ = true;
         WaitUntilDrawn();
     }
+#endif
 
     void WaitUntilDrawn() {
         drawn_ = false;
@@ -3463,14 +3471,14 @@ private:
         HidePage(GTK_WIDGET(window_), GTK_WIDGET(webview_));
         placement_.Show(options_.activate);
     }
-#endif
-
+#else
     // As the main window's (LinuxBackend::HideUntilDrawn).
     void HideUntilDrawn() {
         HidePage(GTK_WIDGET(window_), GTK_WIDGET(webview_));
         invisible_ = true;
         WaitUntilDrawn();
     }
+#endif
 
     void WaitUntilDrawn() {
         drawn_ = false;

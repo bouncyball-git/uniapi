@@ -8,9 +8,9 @@
  * exits with 0 when every check passes. The page half is web/index.html. It calls every C
  * function that can run unattended; the dialogs and uniapi_alert wait for a person, and so do
  * the handlers for dropped files, a clicked notification and a second launch (set here, never
- * called; the drop, tray and desktop tests cover the C++ side), so the
- * checker app (tests/checker) covers those by hand. The behaviour behind these functions is
- * the C++ library's, which the C++ self-test checks in depth: this test checks the C layer
+ * called; the drop, tray and desktop tests cover the C++ side), so the checker app
+ * (tests/checker_c) covers those by hand. The behaviour behind these functions is the C++
+ * library's, which the C++ self-test checks in depth: this test checks the C layer
  * (arguments, results, memory, errors) and that each function reaches the right C++ one.
  *
  * It resizes the window and switches full screen on and off for a moment.
@@ -233,7 +233,6 @@ static void write_dom(void* user, uniapi_dom* dom);
 /* A further window (step "A further window"): opened, its page connects, a call into it, then
  * closed by C. */
 static uniapi_window* window;
-static int window_closed;
 static int window_close_asked; /* its close handler: never asked by uniapi_window_close */
 static int main_close_asked;   /* the main window's: never asked by uniapi_quit */
 
@@ -268,7 +267,6 @@ static void continue_later(void* user) {
 
 static void on_window_closed(void* user) {
     (void)user;
-    window_closed = 1;
     window = NULL; /* destroyed once this returns */
     check("uniapi_window_close closes it without asking its close handler: uniapi_window_on_closed",
           window_close_asked == 0, "");

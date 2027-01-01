@@ -20,7 +20,9 @@ class LayerSurface final : public Surface {
 public:
     explicit LayerSurface(Rgb colour) {
         layer_ = [CALayer layer];
-        layer_.backgroundColor = CGColorCreateSRGB(colour.r / 255.0, colour.g / 255.0, colour.b / 255.0, 1.0);
+        CGColorRef color = CGColorCreateSRGB(colour.r / 255.0, colour.g / 255.0, colour.b / 255.0, 1.0);
+        layer_.backgroundColor = color;
+        CGColorRelease(color);
         other_ = [NSObject new];
     }
     void* native() override { return (__bridge void*)layer_; }

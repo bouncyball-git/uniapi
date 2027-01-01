@@ -151,7 +151,7 @@ void RememberPlacement(const std::string& name, const SavedPlacement& placement)
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return;
-        out << placements.dump(2);
+        out << placements.dump(2, ' ', false, json::error_handler_t::replace);  // (a name may hold any bytes)
         if (!out.flush()) return;
     }
     fs::rename(temp, file, error);

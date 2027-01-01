@@ -2049,7 +2049,7 @@ std::optional<detail::SavedPlacement> Window::Impl::CurrentPlacement() const {
     return p;
 }
 
-// Where the screens aren't known before run(), the position is kept, and the backend checks it
+// Before run(), where the screens aren't known, the position is kept, and the backend checks it
 // against the screens when it makes the window.
 void Window::Impl::ApplyPlacement(detail::SavedPlacement p) {
     if (!window || closed) return;
@@ -2199,6 +2199,7 @@ Window& App::openWindow(WindowOptions options) {
     std::unique_ptr<Window> window(new Window(link));
     link->owner = window.get();
     link->own = program.backend->OpenWindow(options, link->Events());
+    if (!link->own) throw std::runtime_error("openWindow: the system couldn't make the window");
     link->window = link->own.get();
     link->dom = &window->stream(std::string(kDomStream), kDomSlotBytes, kDomSlots);
     if (!options.rememberPlacement.empty()) link->RestorePlacement(options.rememberPlacement);

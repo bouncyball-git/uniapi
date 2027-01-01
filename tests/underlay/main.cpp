@@ -13,8 +13,8 @@
 //   uniapi_underlay_test          keeps the window open with the results
 //   uniapi_underlay_test --exit   closes when done, without taking focus (ctest)
 //
-// The platform part (Surface: a layer of one colour, and the window's pixels read back) is
-// surface_windows.cpp; macOS and Linux get theirs with their backends.
+// The platform part (Surface: a layer of one colour, and the window's pixels read back where the
+// system allows it) is in surface_windows.cpp, surface_macos.mm and surface_linux.cpp.
 
 #include "surface.hpp"
 

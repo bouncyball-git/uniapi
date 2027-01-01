@@ -511,7 +511,10 @@ private:
             if (watched[1].revents) return;  // stopping
             if (!(watched[0].revents & POLLIN)) continue;
             const int client = accept(fd_, nullptr, nullptr);
-            if (client < 0) continue;
+            if (client < 0) {
+                poll(&watched[1], 1, 50);  // no file descriptors left, say: not at full speed
+                continue;
+            }
             fcntl(client, F_SETFD, FD_CLOEXEC);
             Deadline(client, 3);
             std::vector<std::string> args;

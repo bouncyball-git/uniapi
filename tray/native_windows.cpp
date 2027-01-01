@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,7 @@ class WinNative final : public Native {
 public:
     explicit WinNative(std::function<bool(int)> clicked) : clicked_(std::move(clicked)) {}
     ~WinNative() override {
+        *alive_ = false;
         Remove();
         if (icon_) DestroyIcon(icon_);
     }
@@ -207,9 +209,11 @@ private:
         // The menu closes when you click elsewhere only if its window is in the foreground; the
         // message after it lets the menu end properly (as Microsoft's notes on TrackPopupMenu say).
         SetForegroundWindow(window_);
+        const std::shared_ptr<bool> alive = alive_;  // the menu runs a loop: the tray may go meanwhile
         const int chosen = int(TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, x, y, window_, nullptr));
-        PostMessageW(window_, WM_NULL, 0, 0);
         DestroyMenu(menu);
+        if (!*alive) return;
+        PostMessageW(window_, WM_NULL, 0, 0);
         int index = chosen - 1;
         if (index >= 0 && changed_) {
             // Another menu was set while this one was open: the item of that name in it, if any.
@@ -244,6 +248,7 @@ private:
     std::vector<std::string> labels_;
     std::vector<int> flags_;
     bool changed_ = false;  // SetMenu since the menu opened
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);  // false once destroyed
 };
 
 }  // namespace

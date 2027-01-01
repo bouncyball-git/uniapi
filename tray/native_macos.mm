@@ -136,9 +136,10 @@ public:
         if (menu_.numberOfItems == 0 || !item_) return;
         // The status item opens its menu itself, placed and highlighted as the system's are, when it
         // has one: given it for this click only, so the next click comes here again.
-        item_.menu = menu_;
-        [item_.button performClick:nil];
-        item_.menu = nil;
+        NSStatusItem* item = item_;  // the menu runs a loop: the tray may go meanwhile
+        item.menu = menu_;
+        [item.button performClick:nil];
+        item.menu = nil;
     }
 
     void Chosen(int index) { clicked_(index); }

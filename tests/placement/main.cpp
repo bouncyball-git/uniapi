@@ -462,7 +462,7 @@ int main() {
 #endif
         }
 
-        // The main window remembered: given before run(), where the screens may not be known yet.
+        // The main window remembered: given before run().
         co_await uniapi::switchToBackground();
         const int firstRun = RunSelf("--main-first");
         const int secondRun = firstRun == 0 ? RunSelf("--main-second") : -1;
