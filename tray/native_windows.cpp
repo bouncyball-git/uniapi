@@ -118,6 +118,7 @@ public:
     void SetMenu(const std::vector<std::string>& labels, const std::vector<int>& flags) override {
         labels_ = labels;
         flags_ = flags;
+        changed_ = true;
     }
 
     void Remove() override {
@@ -190,7 +191,9 @@ private:
         if (labels_.empty() || !window_) return;
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        for (size_t i = 0; i < labels_.size(); ++i) {
+        changed_ = false;
+        const std::vector<std::string> shown = labels_;
+        for (size_t i = 0; i < shown.size(); ++i) {
             const int f = flags_[i];
             if (f & kSeparator) {
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -199,7 +202,7 @@ private:
             UINT kind = MF_STRING;
             if (f & kChecked) kind |= MF_CHECKED;
             if (f & kDisabled) kind |= MF_GRAYED;
-            AppendMenuW(menu, kind, UINT_PTR(i + 1), Wide(labels_[i]).c_str());
+            AppendMenuW(menu, kind, UINT_PTR(i + 1), Wide(shown[i]).c_str());
         }
         // The menu closes when you click elsewhere only if its window is in the foreground; the
         // message after it lets the menu end properly (as Microsoft's notes on TrackPopupMenu say).
@@ -207,7 +210,14 @@ private:
         const int chosen = int(TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, x, y, window_, nullptr));
         PostMessageW(window_, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        if (chosen > 0) clicked_(chosen - 1);
+        int index = chosen - 1;
+        if (index >= 0 && changed_) {
+            // Another menu was set while this one was open: the item of that name in it, if any.
+            const auto at = std::find(labels_.begin(), labels_.end(), shown[size_t(index)]);
+            index = at == labels_.end() ? -1 : int(at - labels_.begin());
+            if (index >= 0 && (flags_[size_t(index)] & (kSeparator | kDisabled))) index = -1;
+        }
+        if (index >= 0) clicked_(index);
     }
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -233,6 +243,7 @@ private:
     std::string tooltip_;
     std::vector<std::string> labels_;
     std::vector<int> flags_;
+    bool changed_ = false;  // SetMenu since the menu opened
 };
 
 }  // namespace

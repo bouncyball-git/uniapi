@@ -40,6 +40,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -126,10 +127,24 @@ using uniapi::detail::MacWindow;
 // A window that can be held by a modal window (WindowOptions::modal): no input, never key, a
 // click brings the modal window forward instead.
 @interface UniapiNSWindow : NSWindow
-@property(nonatomic, weak) NSWindow* heldBy;
+@property(nonatomic, strong) NSMutableArray<NSWindow*>* holders;  // the modal windows open, the latest last
+@property(nonatomic, readonly) NSWindow* heldBy;                  // the latest; nil: none
+- (void)hold:(NSWindow*)holder;
+- (void)letGo:(NSWindow*)holder;
 @end
 
 @implementation UniapiNSWindow
+- (NSWindow*)heldBy {
+    return self.holders.lastObject;
+}
+- (void)hold:(NSWindow*)holder {
+    if (!self.holders) self.holders = [NSMutableArray array];
+    [self.holders removeObjectIdenticalTo:holder];
+    [self.holders addObject:holder];
+}
+- (void)letGo:(NSWindow*)holder {
+    [self.holders removeObjectIdenticalTo:holder];
+}
 - (BOOL)canBecomeKeyWindow {
     return self.heldBy == nil && [super canBecomeKeyWindow];
 }
@@ -565,7 +580,11 @@ public:
     }
 
     WindowState State() const override {
-        if (!window_ || setup_.hidden) return statePending_ ? state_ : WindowState::Normal;
+        if (!window_) return statePending_ ? state_ : WindowState::Normal;
+        if (setup_.hidden) {  // as it will be when shown: a minimised one is restored then
+            if (statePending_) return state_;
+            return window_.isZoomed ? WindowState::Maximized : WindowState::Normal;
+        }
         if (window_.isMiniaturized) return WindowState::Minimized;
         return window_.isZoomed ? WindowState::Maximized : WindowState::Normal;
     }
@@ -750,7 +769,10 @@ public:
     }
 
     void Hold(NSWindow* holder) {
-        if (auto* window = static_cast<UniapiNSWindow*>(window_)) window.heldBy = holder;
+        if (auto* window = static_cast<UniapiNSWindow*>(window_)) [window hold:holder];
+    }
+    void LetGo(NSWindow* holder) {
+        if (auto* window = static_cast<UniapiNSWindow*>(window_)) [window letGo:holder];
     }
 
     // A notification clicked (the main window's events).
@@ -764,7 +786,7 @@ public:
     }
 
 private:
-    void ReleaseHold();  // a modal window lets the main window take input again
+    void ReleaseHold();  // a modal window lets the main window take input again, unless another holds it
 
     // The state asked for (minimize, maximize, restore), on a window on screen.
     void ApplyState() {
@@ -1037,26 +1059,9 @@ public:
     // Posted functions run in order, on the main thread, also while a dialog or a window drag
     // runs its own loop (common modes).
     void Post(std::function<void()> fn) override {
-        std::shared_ptr<PostQueue> queue = posted_;
-        bool schedule;
-        {
-            std::lock_guard<std::mutex> lock(queue->mutex);
-            queue->items.push_back(std::move(fn));
-            schedule = !queue->scheduled;
-            queue->scheduled = true;
-        }
-        if (!schedule) return;
-        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-            std::vector<std::function<void()>> items;
-            {
-                std::lock_guard<std::mutex> lock(queue->mutex);
-                if (!queue->backend) return;
-                items.swap(queue->items);
-                queue->scheduled = false;
-            }
-            for (auto& item : items) item();
-        });
-        CFRunLoopWakeUp(CFRunLoopGetMain());
+        std::lock_guard<std::mutex> lock(posted_->mutex);
+        posted_->items.push_back(std::move(fn));
+        SchedulePosted(posted_);
     }
 
     bool OnUiThread() const override { return std::this_thread::get_id() == uiThread_; }
@@ -1302,10 +1307,43 @@ private:
     // Shared with the blocks that drain it, which may run after the backend has gone.
     struct PostQueue {
         std::mutex mutex;
-        std::vector<std::function<void()>> items;
+        std::deque<std::function<void()>> items;
         bool scheduled = false;
         MacBackend* backend = nullptr;  // nullptr once it has gone
     };
+
+    static void SchedulePosted(const std::shared_ptr<PostQueue>& posted) {  // with its mutex held
+        if (posted->scheduled) return;
+        posted->scheduled = true;
+        std::shared_ptr<PostQueue> queue = posted;  // the block's own
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+            RunPosted(queue);
+        });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
+
+    // Each function leaves the queue as its turn comes, and another turn of the loop is arranged
+    // while more wait: one that runs a loop of its own (a dialog) leaves the others to that loop,
+    // in order. Only as many as were there, so that functions posting more don't hold up the rest.
+    static void RunPosted(const std::shared_ptr<PostQueue>& queue) {
+        size_t turns;
+        {
+            std::lock_guard<std::mutex> lock(queue->mutex);
+            queue->scheduled = false;
+            turns = queue->items.size();
+        }
+        while (turns-- > 0) {
+            std::function<void()> fn;
+            {
+                std::lock_guard<std::mutex> lock(queue->mutex);
+                if (!queue->backend || queue->items.empty()) return;  // gone, or run in the last one's loop
+                fn = std::move(queue->items.front());
+                queue->items.pop_front();
+                if (!queue->items.empty()) SchedulePosted(queue);
+            }
+            fn();
+        }
+    }
 
     AppOptions options_;
     std::string origin_;  // "uniapi://<host>"
@@ -1329,9 +1367,7 @@ MacWindow::~MacWindow() {
     if (view_) ((UniapiWebView*)view_).host = nullptr;
     if (viewDelegate_) viewDelegate_.host = nullptr;
     if (windowDelegate_) windowDelegate_.host = nullptr;
-    if (setup_.modal) {
-        if (MacWindow* main = backend_.Main(); main && main != this) main->Hold(nil);
-    }
+    if (setup_.modal) ReleaseHold();
     if (window_) {
         // Closed without events (the App ending while it is open).
         UniapiNSWindow* window = window_;
@@ -1502,15 +1538,18 @@ void MacWindow::SetVisible(bool visible) {
 }
 
 void MacWindow::ReleaseHold() {
-    if (MacWindow* main = backend_.Main(); main && main != this) main->Hold(nil);
+    if (MacWindow* main = backend_.Main(); main && main != this && window_) main->LetGo(window_);
 }
 
 void MacWindow::OnClosing() {
     if (closing_) return;
     closing_ = true;
     if (setup_.modal) {
-        if (MacWindow* main = backend_.Main(); main && main != this) main->Hold(nil);
-        if (NSWindow* owner = owner_) [owner makeKeyAndOrderFront:nil];
+        ReleaseHold();
+        MacWindow* main = backend_.Main();
+        if (NSWindow* owner = owner_; owner && main && main->IsVisible() && !setup_.hidden) {
+            [owner makeKeyAndOrderFront:nil];  // (not one the program hid)
+        }
     }
     if (setup_.main) backend_.CloseWindows();  // every further window closes with the main one
     if (events_.onClosed) events_.onClosed();  // a further window: the core destroys this later (posted)

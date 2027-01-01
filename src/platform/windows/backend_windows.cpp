@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -383,10 +384,26 @@ public:
         setup_.height = height;
         HWND window = window_;
         if (!window || fullscreen_) return;  // before it exists: it opens at this size
-        if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
         const UINT dpi = GetDpiForWindow(window);
         RECT frame = {0, 0, MulDiv(width, dpi, 96), MulDiv(height, dpi, 96)};
         AdjustWindowRectExForDpi(&frame, WindowStyle(), FALSE, 0, dpi);
+        if (IsZoomed(window) && setup_.hidden) {
+            // Restoring it would show it: the size is its normal one's, taken when it is shown.
+            WINDOWPLACEMENT placement = {sizeof(placement)};
+            GetWindowPlacement(window, &placement);
+            RECT& normal = placement.rcNormalPosition;
+            normal.right = normal.left + (frame.right - frame.left);
+            normal.bottom = normal.top + (frame.bottom - frame.top);
+            placement.showCmd = SW_HIDE;
+            SetWindowPlacement(window, &placement);
+            place_.normal.right = place_.normal.left + (frame.right - frame.left);
+            place_.normal.bottom = place_.normal.top + (frame.bottom - frame.top);
+            restoreOnShow_ = false;
+            place_.state = WindowState::Normal;
+            place_.pending = true;
+            return;
+        }
+        if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
         SetWindowPos(window, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -404,8 +421,11 @@ public:
         // as the normal one (TrackNormal).
         fullscreen_ = on;
         if (on) {
-            savedPlacement_.length = sizeof(savedPlacement_);
-            GetWindowPlacement(window, &savedPlacement_);
+            if (!restoreOnShow_) {  // (else what it goes back to is kept still)
+                savedPlacement_.length = sizeof(savedPlacement_);
+                GetWindowPlacement(window, &savedPlacement_);
+            }
+            restoreOnShow_ = false;
             MONITORINFO monitor = {sizeof(monitor)};
             GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
             SetWindowLongPtrW(window, GWL_STYLE, (style & ~LONG_PTR(WS_OVERLAPPEDWINDOW)) | WS_POPUP);
@@ -414,7 +434,13 @@ public:
                          SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
         } else {
             SetWindowLongPtrW(window, GWL_STYLE, (style & ~LONG_PTR(WS_POPUP)) | WindowStyle());
-            SetWindowPlacement(window, &savedPlacement_);
+            // A hidden window stays hidden: placed now if it was normal, else once it is shown.
+            restoreOnShow_ = setup_.hidden && savedPlacement_.showCmd != SW_SHOWNORMAL;
+            if (!restoreOnShow_) {
+                WINDOWPLACEMENT placement = savedPlacement_;
+                if (setup_.hidden) placement.showCmd = SW_HIDE;
+                SetWindowPlacement(window, &placement);
+            }
             SetWindowPos(window, nullptr, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED |
                              SWP_NOACTIVATE);
@@ -443,9 +469,8 @@ public:
         setup_.hidden = !visible;
         HWND window = window_;
         if (!window) return;
-        const bool modalOwner = setup_.modal && owner_;
         if (!visible) {
-            if (modalOwner) EnableWindow(owner_, TRUE);
+            HoldOwner(false);
             ShowWindow(window, SW_HIDE);
             return;
         }
@@ -461,8 +486,11 @@ public:
                 WaitUntilDrawn();
             }
         }
-        if (modalOwner) EnableWindow(owner_, FALSE);
-        if (IsIconic(window)) {
+        HoldOwner(true);
+        if (restoreOnShow_) {  // out of full screen while it was hidden
+            restoreOnShow_ = false;
+            SetWindowPlacement(window, &savedPlacement_);
+        } else if (IsIconic(window)) {
             ShowWindow(window, SW_RESTORE);
         } else {
             ShowWindow(window, setup_.activate ? SW_SHOW : SW_SHOWNOACTIVATE);
@@ -543,7 +571,12 @@ public:
 
     WindowState State() const override {
         HWND window = window_;
-        if (!window || setup_.hidden) return place_.pending ? place_.state : WindowState::Normal;
+        if (!window) return place_.pending ? place_.state : WindowState::Normal;
+        if (setup_.hidden) {  // as it will be when shown: a minimised one is restored then
+            if (place_.pending) return place_.state;
+            const bool maximized = restoreOnShow_ ? savedPlacement_.showCmd == SW_SHOWMAXIMIZED : IsZoomed(window) != 0;
+            return maximized ? WindowState::Maximized : WindowState::Normal;
+        }
         if (IsIconic(window)) return WindowState::Minimized;
         return IsZoomed(window) ? WindowState::Maximized : WindowState::Normal;
     }
@@ -608,10 +641,10 @@ public:
         }
         ComPtr<IDXGISwapChain1> swapChain;
         if (FAILED(static_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&swapChain)))) return false;
-        underlay_ = swapChain;
+        std::swap(underlay_, swapChain);
         if (!window_) return true;  // set when the window is made (Create)
         if (!AttachUnderlay()) {
-            underlay_.Reset();
+            underlay_ = swapChain;  // the one there, if any, stays
             return false;
         }
         return true;
@@ -739,7 +772,7 @@ private:
     // WM_MOVE and WM_SIZE.
     void TrackNormal() {
         HWND window = window_;
-        if (!window || fullscreen_ || IsIconic(window) || IsZoomed(window)) return;
+        if (!window || fullscreen_ || restoreOnShow_ || IsIconic(window) || IsZoomed(window)) return;
         GetWindowRect(window, &place_.normal);
         place_.hasNormal = true;
     }
@@ -827,6 +860,9 @@ private:
     bool started_ = false;   // its web view is being made
     bool fullscreen_ = false;
     WINDOWPLACEMENT savedPlacement_ = {sizeof(WINDOWPLACEMENT)};
+    bool restoreOnShow_ = false;  // it left full screen while hidden: savedPlacement_ is applied when shown
+    bool holding_ = false;        // it holds its owner (HoldOwner)
+    void HoldOwner(bool hold);    // a modal window: its owner takes no input, or takes it again
     // Placement: before the window exists, how it opens; then its normal rectangle, tracked.
     struct Place {
         bool hasPosition = false;
@@ -911,7 +947,7 @@ public:
         *alive_ = false;  // WebView2 callbacks still pending must not touch this object
         // Every WebView2 object goes before COM shuts down on this thread (further windows are
         // destroyed by the core first), those held by functions still posted too.
-        std::vector<std::function<void()>> left;
+        std::deque<std::function<void()>> left;
         {
             std::lock_guard<std::mutex> lock(postMutex_);
             left.swap(posted_);
@@ -939,7 +975,8 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(postMutex_);
-            if (!posted_.empty()) PostMessageW(MainHandle(), WM_APP_POSTED, 0, 0);
+            postScheduled_ = false;  // (one for an earlier window went with it)
+            SchedulePosted();
         }
         CreateEnvironment();
 
@@ -1048,24 +1085,39 @@ public:
     }
 
     void Post(std::function<void()> fn) override {
-        bool wasEmpty;
-        {
-            std::lock_guard<std::mutex> lock(postMutex_);
-            wasEmpty = posted_.empty();
-            posted_.push_back(std::move(fn));
-        }
-        HWND window = mainHandle_;
-        if (wasEmpty && window) PostMessageW(window, WM_APP_POSTED, 0, 0);
+        std::lock_guard<std::mutex> lock(postMutex_);
+        posted_.push_back(std::move(fn));
+        SchedulePosted();
     }
     void SetMainHandle(HWND window) { mainHandle_ = window; }
 
+    void SchedulePosted() {  // with postMutex_ held
+        const HWND window = mainHandle_;
+        if (postScheduled_ || posted_.empty() || !window) return;  // no window yet: Run asks again
+        postScheduled_ = PostMessageW(window, WM_APP_POSTED, 0, 0) != FALSE;
+    }
+
+    // Each function leaves the queue as its turn comes, and another turn of the loop is arranged
+    // while more wait: one that runs a loop of its own (a dialog) leaves the others to that loop,
+    // in order. Only as many as were there, so that functions posting more don't hold up the rest.
     void RunPosted() {
-        std::vector<std::function<void()>> posted;
+        size_t turns;
         {
             std::lock_guard<std::mutex> lock(postMutex_);
-            posted.swap(posted_);
+            postScheduled_ = false;
+            turns = posted_.size();
         }
-        for (auto& fn : posted) fn();
+        while (turns-- > 0) {
+            std::function<void()> fn;
+            {
+                std::lock_guard<std::mutex> lock(postMutex_);
+                if (posted_.empty()) return;  // run in the last one's loop
+                fn = std::move(posted_.front());
+                posted_.pop_front();
+                SchedulePosted();
+            }
+            fn();
+        }
     }
 
     bool OnUiThread() const override { return GetCurrentThreadId() == uiThread_; }
@@ -1210,6 +1262,16 @@ public:
             break;
         }
     }
+
+    // Explorer restarted: the icon is gone with its notification area, and is added again for the
+    // next balloon.
+    void NoticeIconLost() {
+        noticeAdded_ = false;
+        noticeId_.clear();
+    }
+
+    // The modal windows that hold the main window now.
+    int CountHolds(int change) { return holds_ += change; }
 
     void RemoveNoticeIcon() {
         if (!noticeAdded_) return;
@@ -1494,13 +1556,15 @@ private:
     std::unique_ptr<WebWindow> main_;
     std::vector<WebWindow*> others_;  // further windows (owned by the core)
     ProgramIcons programIcons_;       // the program's icon (its first icon resource), or none
+    int holds_ = 0;                   // CountHolds
     bool noticeAdded_ = false;        // the notification icon is in the notification area
     std::string noticeId_;            // the core's id of the balloon shown
     ComPtr<ICoreWebView2Environment> environment_;
     std::string engineVersion_;  // the WebView2 runtime's, once the environment exists
     ComPtr<ICoreWebView2Environment12> environment12_;
     std::mutex postMutex_;
-    std::vector<std::function<void()>> posted_;
+    std::deque<std::function<void()>> posted_;
+    bool postScheduled_ = false;  // a WM_APP_POSTED is on its way
     std::map<int, Timer> timers_;
     int nextTimer_ = 1;
 };
@@ -1512,7 +1576,7 @@ WebWindow::~WebWindow() {
     if (!setup_.main) backend_.Unregister(this);
     if (window_) {
         silent_ = true;  // the core destroys it (the App ending): no events
-        if (setup_.modal && owner_) EnableWindow(owner_, TRUE);
+        HoldOwner(false);
         DestroyWindow(window_);
     }
     if (controller_) controller_->Close();
@@ -1522,6 +1586,13 @@ WebWindow::~WebWindow() {
     environment_.Reset();
     if (bigIcon_) DestroyIcon(bigIcon_);
     if (smallIcon_) DestroyIcon(smallIcon_);
+}
+
+// The owner (the main window) takes input again once no modal window is open.
+void WebWindow::HoldOwner(bool hold) {
+    if (!setup_.modal || !owner_ || hold == holding_) return;
+    holding_ = hold;
+    EnableWindow(owner_, backend_.CountHolds(hold ? 1 : -1) == 0);
 }
 
 void WebWindow::ApplyBackground() {
@@ -1552,6 +1623,8 @@ bool WebWindow::AttachUnderlay() {
     ComPtr<IDCompositionVisual2> visual;
     if (FAILED(underlayDevice_->CreateVisual(&visual)) || FAILED(visual->SetContent(underlay_.Get())) ||
         FAILED(underlayTarget_->SetRoot(visual.Get())) || FAILED(underlayDevice_->Commit())) {
+        underlayTarget_->SetRoot(underlayVisual_.Get());  // what was there, or nothing
+        underlayDevice_->Commit();
         return false;
     }
     underlayVisual_ = visual;
@@ -1616,7 +1689,7 @@ bool WebWindow::Create(HWND owner) {
     // only by SetVisible.
     everShown_ = !setup_.hidden;
     if (!setup_.hidden) {
-        if (setup_.modal && owner) EnableWindow(owner, FALSE);  // a dialog: its owner waits for it
+        HoldOwner(true);  // a dialog: its owner waits for it
         int show = setup_.activate ? SW_SHOWDEFAULT : SW_SHOWNOACTIVATE;
         if (place_.pending) {  // minimize(), maximize() before it existed
             place_.pending = false;
@@ -1848,6 +1921,8 @@ HRESULT WebWindow::OnControllerCreated(HRESULT result, ICoreWebView2Controller* 
 }
 
 LRESULT WebWindow::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");  // Explorer (re)started
+    if (message == taskbarCreated && taskbarCreated != 0 && setup_.main) backend_.NoticeIconLost();
     switch (message) {
     case WM_GETMINMAXINFO:
         if (setup_.minWidth > 0 || setup_.minHeight > 0) {
@@ -1971,10 +2046,10 @@ LRESULT WebWindow::HandleMessage(HWND window, UINT message, WPARAM wParam, LPARA
         }
         // A dialog gives its owner input back before it goes, so Windows activates the owner
         // (not some other app's window) next.
-        if (setup_.modal && owner_) EnableWindow(owner_, TRUE);
+        HoldOwner(false);
         break;  // DefWindowProc destroys it
     case WM_DESTROY: {
-        if (setup_.modal && owner_) EnableWindow(owner_, TRUE);
+        HoldOwner(false);
         const bool silent = silent_;
         if (!silent && events_.onClosed) events_.onClosed();
         if (controller_) controller_->Close();

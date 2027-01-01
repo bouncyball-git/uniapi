@@ -70,40 +70,61 @@
         return proto === Object.prototype || proto === null;
     }
 
-    function containsBinary(value, depth = 0) {
+    // Each object is looked at once (`seen`): one that contains itself ends there.
+    function containsBinary(value, seen = new Set(), depth = 0) {
+        if (value === null || typeof value !== 'object') return false;
         if (isBinary(value)) return true;
-        if (depth > 64) return false;
-        if (Array.isArray(value)) return value.some((item) => containsBinary(item, depth + 1));
-        if (isPlainObject(value)) return Object.values(value).some((item) => containsBinary(item, depth + 1));
+        if (depth > 64 || seen.has(value)) return false;
+        seen.add(value);
+        if (Array.isArray(value)) return value.some((item) => containsBinary(item, seen, depth + 1));
+        if (isPlainObject(value)) return Object.values(value).some((item) => containsBinary(item, seen, depth + 1));
         return false;
     }
 
-    // A copy of `value` with each binary value replaced by a placeholder, which `found`
-    // collects as {placeholder, body}.
-    function replaceBinary(value, found, depth = 0) {
+    // A copy of `value`, as it is now, with each binary value replaced by a placeholder, which
+    // `found` collects as {placeholder, body}. Throws for what JSON can't hold: a value inside
+    // itself (`above`: what this one is in), a BigInt.
+    function replaceBinary(value, found, above = new Set()) {
         if (isBinary(value)) {
             const placeholder = {};
             found.push({ placeholder, body: value });
             return placeholder;
         }
-        if (depth > 64) return value;
-        if (Array.isArray(value)) return value.map((item) => replaceBinary(item, found, depth + 1));
-        if (isPlainObject(value)) {
-            const copy = {};
-            for (const [key, item] of Object.entries(value)) copy[key] = replaceBinary(item, found, depth + 1);
-            return copy;
+        if (value === null || typeof value !== 'object') return value;
+        if (above.has(value)) throw new TypeError('uniapi: a value that contains itself can\'t be sent');
+        const isArray = Array.isArray(value);
+        if (above.size > 64 || !(isArray || isPlainObject(value))) {  // a Date, an object of a class
+            const text = JSON.stringify(value);
+            return text === undefined ? undefined : JSON.parse(text);
         }
-        return value;
+        above.add(value);
+        let copy;
+        if (isArray) {
+            copy = value.map((item) => replaceBinary(item, found, above));
+        } else {
+            copy = {};
+            for (const [key, item] of Object.entries(value)) copy[key] = replaceBinary(item, found, above);
+        }
+        above.delete(value);
+        return copy;
     }
 
-    // A JSON.stringify replacer. Half an emoji (a lone surrogate, e.g. after slice()) isn't
+    // A message's JSON. Half an emoji (a lone surrogate, e.g. after slice()) isn't
     // valid Unicode; C++'s JSON parser refuses it and would drop the whole message, leaving a
     // call unanswered. It is sent as U+FFFD instead, as TextEncoder does.
     const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+    function jsonOf(message) {
+        const text = JSON.stringify(message);
+        // JSON.stringify writes such a half as an escape, and a whole emoji as it is.
+        return /\\ud[89a-f]/.test(text) ? JSON.stringify(message, wellFormed) : text;
+    }
+
     function wellFormed(key, value) {
-        if (typeof value !== 'string') return value;
-        if (value.isWellFormed ? value.isWellFormed() : !/[\uD800-\uDFFF]/.test(value)) return value;
-        return value.replace(LONE_SURROGATE, '�');
+        if (typeof value === 'string') return value.replace(LONE_SURROGATE, '\uFFFD');
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+        const keys = Object.keys(value);
+        if (keys.every((name) => name.search(LONE_SURROGATE) < 0)) return value;
+        return Object.fromEntries(keys.map((name) => [name.replace(LONE_SURROGATE, '\uFFFD'), value[name]]));
     }
 
     // --- Transport: the platform's message channel ------------------------------------
@@ -296,7 +317,7 @@
         const ready = new Promise((resolve) => { resolveReady = resolve; });
         const capabilities = { sharedMemory: false };
 
-        const send = (message) => transport.post(JSON.stringify(message, wellFormed));
+        const send = (message) => transport.post(jsonOf(message));
 
         // Calls and events with binary data wait for their uploads; later messages queue behind
         // them so C++ still sees everything in order. Until the connection is ready they all
@@ -328,10 +349,11 @@
 
         // The page lets go of a handout. At once (release(), a lease closed): C++ hears it before
         // whatever the page sends next, so its memory is there for that. Else (collected) in one
-        // done message with the others let go in the same task.
+        // done message with the others let go in the same task. Behind the messages still queued:
+        // one of them may pass that memory.
         function letGo(id, now = false) {
             if (now) {
-                send({ t: 'done', transfer: [id] });
+                sendInTurn({ t: 'done', transfer: [id] });
                 return;
             }
             pendingDone.push(id);
@@ -339,7 +361,7 @@
             queueMicrotask(() => {
                 const ids = pendingDone;
                 pendingDone = [];
-                send({ t: 'done', transfer: ids });
+                sendInTurn({ t: 'done', transfer: ids });
             });
         }
 
@@ -569,21 +591,45 @@
             })();
         }
 
-        // Sends `message` once the binary values in `field` (its args or data) are in shared memory
-        // or uploaded (uploadOnly: always uploaded). onError gets the error if an upload fails or
-        // the message can't be sent (e.g. a value JSON can't hold, like a BigInt).
+        // Sends `text`'s message (JSON, or a function that gives it) after those queued and once
+        // `waitFor` has settled. The catch keeps the queue itself from rejecting, so one failed
+        // message can't skip or fail those after it.
+        function sendQueued(text, waitFor, onError) {
+            queued++;
+            queue = queue.then(() => waitFor).then(() => transport.post(typeof text === 'string' ? text : text()))
+                .catch(onError).finally(() => queued--);
+        }
+
+        function sendInTurn(message) {
+            if (queued === 0) send(message);
+            else sendQueued(jsonOf(message), null, () => {});
+        }
+
+        // Sends `message`, as it is now, once the binary values in `field` (its args or data) are
+        // in shared memory or uploaded (uploadOnly: always uploaded). onError gets the error if an
+        // upload fails or the message can't be sent (e.g. a value JSON can't hold, like a BigInt).
         function sendWithBinary(message, field, onError, uploadOnly = false) {
             let pending = null;
             if (containsBinary(message[field])) {
                 const found = [];
-                message[field] = replaceBinary(message[field], found);
+                try {
+                    message[field] = replaceBinary(message[field], found);
+                } catch (err) {
+                    onError(err);
+                    return;
+                }
                 const lentIds = [];
                 const placed = found.map(({ placeholder, body }) => placeBinary(placeholder, body, lentIds, uploadOnly));
                 const flag = (kind) => { message[kind] = true; };
                 if (placed.every((kind) => typeof kind === 'string')) {
                     placed.forEach(flag);
                 } else {
-                    pending = Promise.all(placed).then((kinds) => kinds.forEach(flag));
+                    // All of them, also after one failed: the memory of the others is given back then.
+                    pending = Promise.allSettled(placed).then((results) => {
+                        const bad = results.find((result) => result.status === 'rejected');
+                        if (bad) throw bad.reason;
+                        results.forEach((result) => flag(result.value));
+                    });
                     pending.catch(() => {});  // handled in the queue below, not "unhandled"
                 }
                 const failed = onError;
@@ -592,19 +638,17 @@
                     failed(err);
                 };
             }
-            if (!pending && queued === 0) {
-                try {
-                    send(message);
-                } catch (err) {
-                    onError(err);
-                }
+            if (pending) {
+                sendQueued(() => jsonOf(message), pending, onError);
                 return;
             }
-            queued++;
-            const waitFor = pending || Promise.resolve();
-            // The catch keeps the queue itself from rejecting, so one failed message can't skip
-            // or fail the messages after it.
-            queue = queue.then(() => waitFor).then(() => send(message)).catch(onError).finally(() => queued--);
+            try {
+                const text = jsonOf(message);
+                if (queued === 0) transport.post(text);
+                else sendQueued(text, null, onError);
+            } catch (err) {
+                onError(err);
+            }
         }
 
         function addStream(info) {
@@ -900,10 +944,9 @@
             let turnDone;
             handlerTurns.set(stream, new Promise((resolve) => { turnDone = resolve; }));
             const entry = streams.get(stream);
-            const handler = streamHandlers.get(stream);
             try {
                 // A frame of a stream that has since been replaced is dropped unread.
-                if (entry && entry.id === id && handler) {
+                if (entry && entry.id === id && streamHandlers.has(stream)) {
                     let bytes = null;
                     if (entry.shared) {
                         const buffer = (regions.get(id) || [])[slot] || await regionFor(id, slot);
@@ -925,7 +968,8 @@
                     }
                     await previousTurn;
                     if (streams.get(stream) !== entry) return;  // replaced while waiting its turn
-                    if (!streamHandlers.has(stream)) return;    // unstream() while waiting
+                    const handler = streamHandlers.get(stream);  // the one there now
+                    if (!handler) return;                       // unstream() while waiting
                     const handled = handler(bytes, meta);
                     turnDone();
                     await handled;
@@ -1073,18 +1117,18 @@
             sink(name) {
                 return sinkHandle(name);
             },
-            // A Uint8Array of `size` bytes to fill and pass to C++ (in a call, a result, an event)
-            // without a copy: shared memory C++ reads as it is, where the page has it (else
-            // memory of the page's own, uploaded when passed). Passed, it is lent: write it again
-            // once C++ let go (await app.returned(bytes); after a call's answer it usually has).
-            // Done with it: app.release(bytes), and the next sharedBuffer() of about its size is
-            // that same memory; dropped, it goes back to C++ when it is collected.
             // Testing only (tests/selftest): the page's side of the transfer pool, its leases (kept
             // by the library), handouts that came before the message naming them, and handouts
             // with values C++ hasn't let go of.
             _transfers() {
                 return { leases: leases.size, arrived: arrived.size, lent: lent.size };
             },
+            // A Uint8Array of `size` bytes to fill and pass to C++ (in a call, a result, an event)
+            // without a copy: shared memory C++ reads as it is, where the page has it (else
+            // memory of the page's own, uploaded when passed). Passed, it is lent: write it again
+            // once C++ let go (await app.returned(bytes); after a call's answer it usually has).
+            // Done with it: app.release(bytes), and the next sharedBuffer() of about its size is
+            // that same memory; dropped, it goes back to C++ when it is collected.
             async sharedBuffer(size) {
                 if (!Number.isInteger(size) || size < 0) {
                     throw new RangeError('uniapi: sharedBuffer(size) takes a whole number of bytes');

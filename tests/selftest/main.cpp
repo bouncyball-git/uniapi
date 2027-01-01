@@ -406,7 +406,7 @@ void SelfTest::Start() {
                 Check("a stream that couldn't be allocated doesn't stop the page, and refuses acquire()",
                       !hugeStream_->acquire(slot));
             } else {
-                Note("built with AddressSanitizer: the stream too large to allocate is left out");
+                Note("built with a sanitizer: the stream too large to allocate is left out");
             }
             sharedAtStart_ = app_.sharedMemory();
             if (!sharedRequested_) {
@@ -444,9 +444,10 @@ void SelfTest::CheckBeforeRun() {
     stream_ = &app_.stream("test", kSlotBytes, kSlots);
     // Allocated when the web view exists, where it fails: that must not stop the page from
     // loading (it did: the navigation after the allocations never ran). 2^60 bytes is beyond
-    // any address space; 1 TB isn't on Linux, where a sparse memfd maps fine. AddressSanitizer
-    // ends the program on such an allocation instead of throwing, so not under it.
-#if !defined(__SANITIZE_ADDRESS__)
+    // any address space; 1 TB isn't on Linux, where a sparse memfd maps fine. The address
+    // and thread sanitizers end the program on such an allocation instead of throwing, so not
+    // under them.
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
     hugeStream_ = &app_.stream("huge", size_t(1) << 60, 1);
 #endif
     uniapi::Stream::Slot slot;
@@ -549,6 +550,7 @@ void SelfTest::ExposeFunctions() {
         return (name == "bench" ? benchSink_ : sink_)->received();
     });
     app_.expose("takeBytes", [](const uniapi::Bytes& bytes) { return bytes.size(); });
+    app_.expose("askUnwaited", [this] { app_.call("jsBytes"); });  // and nobody waits for the answer
     // A cross-origin iframe in the page tries every way to call this; none may get through.
     app_.expose("calledFromIframe", [this] { iframeReachedCpp_ = true; });
     app_.expose("wasCalledFromIframe", [this] { return iframeReachedCpp_; });

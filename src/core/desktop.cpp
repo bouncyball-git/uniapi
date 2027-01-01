@@ -188,7 +188,8 @@ std::string LaunchMessage() {
     std::error_code error;
     const fs::path dir = fs::current_path(error);
     json launch = {{"args", arguments()}, {"dir", error ? std::string() : dir.u8string()}};
-    return launch.dump() + "\n";
+    // An argument needn't be UTF-8 (a file name on Linux): what isn't arrives as U+FFFD.
+    return launch.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
 }
 
 // Reads one launch line; false if it isn't one.

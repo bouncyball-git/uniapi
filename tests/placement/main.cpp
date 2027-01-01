@@ -331,6 +331,14 @@ int main() {
         app.maximize();
         const bool maximized = co_await WaitFor(app, [&] { return app.maximized(); });
         const std::string during = app.placement();
+        app.hide();
+        co_await app.sleep(300ms);
+        const std::string hidden = app.placement();
+        app.show();
+        const bool still = co_await WaitFor(app, [&] { return app.maximized(); });
+        checks.Check("hidden while maximised: its placement says so still, and so it is when shown again",
+                     hidden.find("\"maximized\":true") != std::string::npos && still, hidden + (still ? "" : " not maximised"));
+        co_await app.sleep(300ms);  // laid out
         app.restore();
         const bool back = co_await WaitFor(app, [&] {
             return !app.maximized() && Near(app.size().width, 700) && Near(app.size().height, 500);

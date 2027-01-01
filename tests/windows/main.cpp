@@ -291,18 +291,37 @@ int main() {
                      std::to_string(onlyMain) + " " + std::to_string(clash) + " " + std::to_string(bothSeen.size()));
 
         // 5. Navigating it: its page goes and a new one connects.
+        // Its stream, taken from it before that and given back after, reaches the new page.
+        stream.removeWindow(*second.window);
+        frames = 0;
         second.window->navigate("/second.html?again");
         ok = co_await WaitFor(app, [&] { return second.connects.size() == 2; });
+        stream.addWindow(*second.window);
+        const bool added = stream.acquire(slot) && stream.publish(slot, 1, {{"seq", 2}});
+        const bool arrived = co_await WaitFor(app, [&] { return frames > 0; });
+        checks.Check("a stream taken from its own window and given back to it, once the page is another, reaches that one",
+                     ok && added && arrived && frames == 1 && stream.windows().size() == 1,
+                     std::to_string(added) + " " + std::to_string(frames) + " " + std::to_string(stream.windows().size()));
         checks.Check("navigated, a further window's page goes (onDisconnect) and the new one connects",
                      ok && second.disconnects == std::vector<std::string>{"second"} && second.connects.back() == "again",
                      std::to_string(second.connects.size()));
 
-        // 6. A modal window: the main window takes no input until it closes.
+        // 6. A modal window: the main window takes no input until it closes, also when another one
+        // closes first.
         uniapi::WindowOptions modalOptions = Options(std::string(kTitle) + ": modal", keepOpen);
         modalOptions.modal = true;
         modal.Watch(app.openWindow(modalOptions), modalOptions.title);
         modal.window->navigate("/second.html?modal");
         ok = co_await WaitFor(app, [&] { return !modal.report.is_null(); });
+        Watched other;
+        uniapi::WindowOptions otherOptions = modalOptions;
+        otherOptions.title = std::string(kTitle) + ": another modal";
+        other.Watch(app.openWindow(otherOptions), otherOptions.title);
+        other.window->navigate("/second.html?another");
+        ok = co_await WaitFor(app, [&] { return !other.report.is_null(); }) && ok;
+        other.window->close();
+        ok = co_await WaitFor(app, [&] { return other.closed; }) && ok;
+        co_await app.sleep(50ms);
 #ifdef _WIN32
         const bool disabled = !IsWindowEnabled(Find(kTitle));
 #elif defined(__APPLE__)

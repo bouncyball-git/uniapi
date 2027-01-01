@@ -513,13 +513,19 @@ int main() {
         std::filesystem::remove_all(temp, ignored);
 
         // 4. A second launch: handed over, and it ends.
-        const std::vector<std::string> second = {uniapi::executablePath(), "--second-launch", instanceId, "open",
-                                                 "this file.wav"};
+        std::vector<std::string> second = {uniapi::executablePath(), "--second-launch", instanceId, "open",
+                                           "this file.wav"};
+#ifndef _WIN32
+        second.push_back("caf\xe9.wav");  // a name that isn't UTF-8 (POSIX: any bytes)
+#endif
         const auto start = std::chrono::steady_clock::now();
         co_await uniapi::switchToBackground();
         const int code = Run(second);
         co_await app.switchToUi();
         const bool handed = co_await WaitFor(app, [&] { return launchArgs.size() == 1; });
+#ifndef _WIN32
+        second.back() = "caf\xef\xbf\xbd.wav";  // what isn't UTF-8 arrives as U+FFFD
+#endif
         std::error_code error;
         const std::string here = Utf8(std::filesystem::current_path(error));
         checks.Check("a second launch hands its arguments and folder to the running app (onSecondInstance), and ends",

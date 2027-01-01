@@ -195,6 +195,7 @@ app.expose({
 
 app.expose({
     jsAdd: (a, b) => a + b,
+    jsBytes: () => pattern(1000, 30),
     jsAsync: async (x) => {
         await sleep(5);
         return x * 2;
@@ -642,5 +643,40 @@ async function runTests() {
         afterBad = `rejected: ${err.message}`;
     }
     check('...and the next message still goes out', afterBad && afterBad.size === 2, JSON.stringify(afterBad));
+
+    // What is passed while a value before it is still on its way: as it is now, and in order.
+    const slowly = () => n.takeBytes(new Blob([pattern(1 << 20, 6)]));  // (a Blob is read first)
+    const changing = { n: 1 };
+    const early = [slowly(), n.echo(changing)];
+    changing.n = 2;
+    early.push(n.echo(changing));
+    await expectValue('queued values are sent as they were when passed', Promise.all(early), [1 << 20, { n: 1 }, { n: 2 }]);
+    const lending = await n.makeBytes(1000, 28);
+    const inOrder = [slowly(), n.takeBytes(lending)];
+    app.release(lending);
+    await expectValue('app.release() right after a call that passes the memory comes after it', Promise.all(inOrder),
+                      [1 << 20, 1000]);
+
+    await expectValue('half an emoji in a key arrives as U+FFFD', n.echo({ ['a\ud83d']: 1, '😀': 'b\ud83d' }),
+                      { 'a\ufffd': 1, '😀': 'b\ufffd' });
+    const loop = { list: [] };
+    loop.again = loop;
+    loop.list.push(loop, loop);
+    await expectError('a value that contains itself rejects', n.echo(loop), '');
+    loop.bytes = new Uint8Array(3);
+    await expectError('...and so with binary data in it', n.echo(loop), 'contains itself');
+
+    // One of two values fails: the other's memory isn't left lent to C++.
+    const lentNow = () => app._transfers().lent;
+    await waitFor(() => lentNow() === 0, 'C++ to let go of everything').catch(() => {});
+    const lentBefore = lentNow();
+    const unreadable = new Blob(['x']);
+    unreadable.stream = unreadable.arrayBuffer = () => { throw new Error('unreadable'); };
+    await expectError('a Blob that can\'t be read rejects the call', n.echo([pattern(3 << 20, 2), unreadable]), 'unreadable');
+    await sleep(200);
+    check('...and leaves no memory lent', lentNow() === lentBefore, `${lentBefore} before, ${lentNow()} after`);
+    await n.askUnwaited();
+    await sleep(200);
+    check('a value returned to C++ that nobody waits for leaves no memory lent', lentNow() === lentBefore, `${lentBefore} before, ${lentNow()} after`);
     return results;
 }

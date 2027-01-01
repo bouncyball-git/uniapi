@@ -1232,16 +1232,14 @@ void Stream::Impl::ResetForNewPage(Window::Impl* w) {
     if (!t) return;
     const bool freed = DropHeld(*t);
     t->pageFetches = !w->useShared;  // a web view without shared memory fetches
-    if (!t->active) {
-        RemoveTarget(w);
-        return;
-    }
-    if (w == window) {
+    const bool active = t->active;
+    if (!active && w != window) RemoveTarget(w);  // removed, and now its page is gone
+    if (w == window && active) {
         waiting = false;  // its own page starts again (onConnect)
     } else if (freed && waiting) {
-        // Another window's page went away holding slots the others had handed back: tell C++,
-        // later (this runs inside the platform's navigation or close event, and onSlotFreed may
-        // replace this very stream).
+        // Another window's page (or its own, removed from it) went away holding slots the others
+        // had handed back: tell C++, later (this runs inside the platform's navigation or close
+        // event, and onSlotFreed may replace this very stream).
         waiting = false;
         App::Impl* program = window->app.get();
         const uint64_t streamId = id;
@@ -1263,7 +1261,8 @@ void Stream::Impl::Release(Window::Impl* w, int index) {
     if (!(t->held & bit)) return;
     t->held &= ~bit;
     const bool freed = FreeIfUnheld(index);
-    if (!t->active && t->held == 0) RemoveTarget(w);  // removed, and now it has handed everything back
+    // Removed, and now it has handed everything back.
+    if (!t->active && t->held == 0 && w != window) RemoveTarget(w);
     if (!freed) return;
     ++delivered;
     if (waiting) {
@@ -1273,7 +1272,8 @@ void Stream::Impl::Release(Window::Impl* w, int index) {
     }
 }
 
-// Out of the stream for good: what its page held is dropped.
+// Out of the stream for good: what its page held is dropped. Another window: the one it belongs
+// to stays in the list, inactive once removed.
 void Stream::Impl::RemoveTarget(Window::Impl* w) {
     auto it = std::find_if(targets.begin(), targets.end(), [&](const Target& t) { return t.window == w; });
     if (it == targets.end()) return;
@@ -2563,7 +2563,7 @@ void Window::Impl::StartPage(const std::string& name) {
     for (Stream::Impl* stream : PageStreams()) {
         stream->ResetForNewPage(this);
         const Stream::Impl::Target* t = stream->TargetOf(this);
-        if (!t || !t->active) continue;
+        if (!t) continue;  // (one of its own taken from it is there: it may be given back)
         infos.push_back(stream->Info(*t));
         sent.push_back(stream);
     }
@@ -2754,19 +2754,22 @@ void Window::Impl::Dispatch(const std::string& text) {
     } else if (type == "call") {
         HandleCall(message);
     } else if (type == "result") {
-        auto it = pendingCalls.find(message.value("id", uint64_t(0)));
-        if (it == pendingCalls.end()) return;
-        auto done = std::move(it->second);
-        pendingCalls.erase(it);
+        // Nobody may wait for it (call() without `done`): its binary data is taken all the same,
+        // which gives the memory it came in back to the page.
+        std::function<void(const Result&)> done;
+        if (auto it = pendingCalls.find(message.value("id", uint64_t(0))); it != pendingCalls.end()) {
+            done = std::move(it->second);
+            pendingCalls.erase(it);
+        }
         const bool ok = message.value("ok", false);
         json value = ok ? message.value("value", json()) : json();
         UploadedBytes bytes;  // binary data in the result: valid while done runs
         if (ok && ((message.value("uploads", false) && !TakeUploads(value, bytes.tokens)) ||
                    (message.value("regions", false) && !TakeRegions(value, bytes.tokens)))) {
-            done(Result{false, nullptr, "binary data for this result didn't arrive"});
+            if (done) done(Result{false, nullptr, "binary data for this result didn't arrive"});
             return;
         }
-        done(Result{ok, std::move(value), message.value("error", "")});
+        if (done) done(Result{ok, std::move(value), message.value("error", "")});
     } else if (type == "event") {
         const auto* found = FindEvent(message.value("name", ""));
         json data = message.value("data", json());

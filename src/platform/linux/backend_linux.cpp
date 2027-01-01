@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -746,6 +747,18 @@ public:
 #else
         gtk_window_deiconify(window_);
 #endif
+        // Wayland: it opens maximised, and keeps its normal size. X11: maximised once it is there,
+        // else the window manager takes the large size as the normal one.
+        if (statePending_ && state_ == WindowState::Maximized && !IsX11() && !gtk_widget_get_visible(GTK_WIDGET(window_))) {
+            statePending_ = false;
+            gtk_window_maximize(window_);
+        }
+#ifndef UNIAPI_GTK4
+        if (statePending_ && state_ == WindowState::Maximized && hasNormal_ && IsX11() &&
+            !gtk_widget_get_visible(GTK_WIDGET(window_))) {
+            gtk_window_move(window_, normal_.x, normal_.y);  // where it goes back to
+        }
+#endif
         if (activate) {
             gtk_window_present(window_);
         } else {
@@ -767,6 +780,11 @@ public:
             remapping_ = false;
         }
 #endif
+        if (gtk_window_is_maximized(window_)) {  // hidden, it isn't any more: again when shown (Show)
+            state_ = WindowState::Maximized;
+            statePending_ = true;
+            if (IsX11()) gtk_window_unmaximize(window_);  // so that the window manager knows its normal size then
+        }
         gtk_widget_set_visible(GTK_WIDGET(window_), FALSE);
     }
 
@@ -908,7 +926,10 @@ public:
     }
 
     WindowState State() const {
-        if (!window_ || (hidden && *hidden)) return statePending_ ? state_ : WindowState::Normal;
+        if (!window_) return statePending_ ? state_ : WindowState::Normal;
+        if (hidden && *hidden) {  // as it will be when shown
+            return statePending_ ? state_ : WindowState::Normal;
+        }
 #ifdef UNIAPI_GTK4
         GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window_));
         if (surface && GDK_IS_TOPLEVEL(surface) && (gdk_toplevel_get_state(GDK_TOPLEVEL(surface)) & GDK_TOPLEVEL_STATE_MINIMIZED)) {
@@ -1012,7 +1033,8 @@ private:
     // while normal are kept for NormalBounds.
     void Changed() {
         GdkWindow* surface = window_ ? gtk_widget_get_window(GTK_WIDGET(window_)) : nullptr;
-        if (surface && !(gdk_window_get_state(surface) &
+        if (surface && !(hidden && *hidden) &&  // (a hidden window has lost its state, not its size)
+            !(gdk_window_get_state(surface) &
                          (GDK_WINDOW_STATE_ICONIFIED | GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN))) {
             Rect now{normal_.x, normal_.y, 0, 0};
             gtk_window_get_size(window_, &now.width, &now.height);
@@ -1294,10 +1316,9 @@ public:
         width_ = width;
         height_ = height;
         tries_ = kTries;
+        seenWidth_ = seenHeight_ = 0;
         Resize();
-        timer_ = g_timeout_add(kCheckMs, +[](gpointer self) -> gboolean {
-            return static_cast<GtkSizeCheck*>(self)->Check();
-        }, this);
+        Look(kCheckMs);
     }
 
     // Also once the window is destroyed.
@@ -1308,8 +1329,14 @@ public:
     }
 
 private:
-    static constexpr guint kCheckMs = 80;
-    static constexpr int kTries = 5;
+    static constexpr guint kCheckMs = 80, kLaterMs = 400;
+    static constexpr int kTries = 10, kLaterTries = 5;  // the last of them further apart: a busy computer
+
+    void Look(guint ms) {
+        timer_ = g_timeout_add(ms, +[](gpointer self) -> gboolean {
+            return static_cast<GtkSizeCheck*>(self)->Check();
+        }, this);
+    }
 
     void Resize() {
 #ifdef UNIAPI_GTK4
@@ -1333,9 +1360,17 @@ private:
 #endif
         if (gtk_widget_get_mapped(widget) && !fullscreen && !gtk_window_is_maximized(window_)) {
             took = width == width_ && height == height_;
+            // Later, a size that changed is the person's (or the desktop's) own: left alone.
+            if (tries_ <= kLaterTries && seenWidth_ && (width != seenWidth_ || height != seenHeight_)) took = true;
+            seenWidth_ = width;
+            seenHeight_ = height;
             if (!took) Resize();
         }
-        if (!took && --tries_ > 0) return G_SOURCE_CONTINUE;
+        if (!took && --tries_ > 0) {
+            if (tries_ != kLaterTries) return G_SOURCE_CONTINUE;
+            Look(kLaterMs);
+            return G_SOURCE_REMOVE;
+        }
         timer_ = 0;
         window_ = nullptr;
         return G_SOURCE_REMOVE;
@@ -1343,6 +1378,7 @@ private:
 
     GtkWindow* window_ = nullptr;
     int width_ = 0, height_ = 0, tries_ = 0;
+    int seenWidth_ = 0, seenHeight_ = 0;  // at the last look
     guint timer_ = 0;
 };
 
@@ -2074,13 +2110,7 @@ public:
     void Post(std::function<void()> fn) override {
         std::lock_guard<std::mutex> lock(postMutex_);
         posted_.push_back(std::move(fn));
-        // One idle source drains the queue, so posted functions run in order.
-        if (!postSource_) {
-            postSource_ = g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer self) -> gboolean {
-                static_cast<LinuxBackend*>(self)->RunPosted();
-                return G_SOURCE_REMOVE;
-            }, this, nullptr);
-        }
+        SchedulePosted();
     }
 
     bool OnUiThread() const override { return std::this_thread::get_id() == uiThread_; }
@@ -2906,14 +2936,35 @@ private:
         if (events_.onReady) events_.onReady(sharedMemory);
     }
 
+    void SchedulePosted() {  // with postMutex_ held
+        if (postSource_) return;
+        postSource_ = g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer self) -> gboolean {
+            static_cast<LinuxBackend*>(self)->RunPosted();
+            return G_SOURCE_REMOVE;
+        }, this, nullptr);
+    }
+
+    // Each function leaves the queue as its turn comes, and another turn of the loop is arranged
+    // while more wait: one that runs a loop of its own (a dialog) leaves the others to that loop,
+    // in order. Only as many as were there, so that functions posting more don't hold up the rest.
     void RunPosted() {
-        std::vector<std::function<void()>> posted;
+        size_t turns;
         {
             std::lock_guard<std::mutex> lock(postMutex_);
-            posted.swap(posted_);
             postSource_ = 0;
+            turns = posted_.size();
         }
-        for (auto& fn : posted) fn();
+        while (turns-- > 0) {
+            std::function<void()> fn;
+            {
+                std::lock_guard<std::mutex> lock(postMutex_);
+                if (posted_.empty()) return;  // run in the last one's loop
+                fn = std::move(posted_.front());
+                posted_.pop_front();
+                if (!posted_.empty()) SchedulePosted();
+            }
+            fn();
+        }
     }
 
     void OnDestroyed() {
@@ -2980,7 +3031,7 @@ private:
     GdkPixbuf* icon_ = nullptr;
 #endif
     std::mutex postMutex_;
-    std::vector<std::function<void()>> posted_;
+    std::deque<std::function<void()>> posted_;
     guint postSource_ = 0;
     bool readyReported_ = false;
     bool handshakeSent_ = false;
