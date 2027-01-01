@@ -84,7 +84,6 @@ struct Updater::Impl : std::enable_shared_from_this<Updater::Impl> {
     State state;
     bool installWanted = false, restartWanted = false;
     int confirming = 0;  // the timer waiting for the new version's page
-    int endingStep = 0;
 
     bool CanInstall() const {
         return InstallsHere() && !program.empty() && RunningProgram() == program.u8string() && !ManagedPlace(program.u8string()) && Replaceable(program);
@@ -320,7 +319,6 @@ void Updater::Impl::Stop() {
 
 // The App ends: install what is ready and wanted, and start it.
 void Updater::Impl::End() {
-    endingStep = 0;
     owner = nullptr;
     if (confirming) {
         // Closed before its page connected: that start counts, and the note stays.
@@ -356,7 +354,7 @@ Updater::Updater(App& app, Options options) : impl_(std::make_shared<Impl>()) {
     // An update folder that can't be read or written must not keep the app from starting.
     Guarded("looking at the last update", [&] { impl_->Start(); });
     // It keeps the Impl: what is ready is installed when the App ends, also when the Updater went first.
-    impl_->endingStep = detail::AddEndingStep(app, [impl = impl_] { impl->End(); });
+    detail::AddEndingStep(app, [impl = impl_] { impl->End(); });
 }
 
 Updater::~Updater() {
@@ -372,7 +370,7 @@ void Updater::check() {
     if (impl.phase == Impl::Phase::Ready) return impl.Later([](Impl& self) { self.Tell<>("Updater::onReady", &Updater::onReady); });
     if (impl.phase != Impl::Phase::Idle) return;
     impl.phase = Impl::Phase::Checking;
-    // From the event loop: before run() no thread may be started yet (libsoup's; see backend_linux.cpp).
+    // From the event loop: nothing is told inside this call, nor before run().
     impl.Later([](Impl& self) { self.Check(); });
 }
 

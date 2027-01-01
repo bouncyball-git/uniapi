@@ -58,7 +58,25 @@ app.stream('c-stream', (bytes, meta) => {
 });
 app.on('ping', (data) => app.emit('pong', { got: data }));
 
+let note = null;
+app.on('note', (data) => { note = data.n; });
+
 app.expose({
+    // For the further window: an event C counts, whose function answers, what C's list and event left here.
+    async tryWindow() {
+        app.emit('echo');
+        const whose = await app.native.whose().catch((err) => `rejected: ${err.message}`);
+        for (let i = 0; i < 200 && !document.getElementById('from-c'); i++) await sleep(10);  // (fetched without shared memory)
+        return { whose, dom: document.getElementById('from-c')?.textContent ?? '', note };
+    },
+    async leaveForAnotherSite() {
+        const link = document.createElement('a');
+        link.href = 'https://example.invalid/c-api';
+        document.body.append(link);
+        link.click();
+        link.remove();
+        await sleep(300);  // (refused: this page stays)
+    },
     jsAdd: (a, b) => a + b,
     askWhoCalls: () => app.native.whoCalls(),  // the app's function, from this window's page
     jsThrows: () => { throw new Error('js boom'); },

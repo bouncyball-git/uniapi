@@ -441,7 +441,9 @@ private:
                                                   g_variant_new("(@ai)", g_variant_new_array(G_VARIANT_TYPE_INT32, nullptr, 0)));
             gint32 id = 0;
             gchar* event = nullptr;
-            while (g_variant_iter_next(events, "(is@vu)", &id, &event, nullptr, nullptr)) {
+            // A menu item may destroy the tray: the events after it go nowhere.
+            const std::weak_ptr<bool> alive = me->alive_;
+            while (!alive.expired() && g_variant_iter_next(events, "(is@vu)", &id, &event, nullptr, nullptr)) {
                 me->MenuEvent(id, event);
                 g_free(event);
             }
@@ -458,6 +460,7 @@ private:
     }
 
     std::function<bool(int)> clicked_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);  // gone with this
     GDBusConnection* bus_ = nullptr;
     std::string busName_;
     std::string id_ = "uniapi";

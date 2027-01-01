@@ -15,10 +15,11 @@
 # UNIAPI_ENTRY_FILE (where to write the entry first), UNIAPI_ENTRY_DESTINATION (relative).
 
 set(exe "${CMAKE_INSTALL_PREFIX}/${UNIAPI_ENTRY_EXE}")
-cmake_path(NORMAL_PATH exe)
+get_filename_component(exe "${exe}" ABSOLUTE)  # without ".." and "//"
 # Desktop Entry Specification: Exec quotes the path (it may have spaces); inside the quotes
-# \ " ` and $ take a backslash. Then, as in every value, a backslash is written \\.
+# \ " ` and $ take a backslash. A % is written %% (%F and others stand for files). Then, as in every value, a backslash is written \\.
 string(REGEX REPLACE "([\\\"`$])" "\\\\\\1" exe "${exe}")
+string(REPLACE "%" "%%" exe "${exe}")
 string(REPLACE "\\" "\\\\" exe "${exe}")
 string(REPLACE "\\" "\\\\" title "${UNIAPI_ENTRY_TITLE}")
 # A value is one line: a line break is written \n.
@@ -65,8 +66,7 @@ file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/${UNIAPI_ENTRY_DESTINATION}" T
 # for a type of the app's own: the existing ones are in it.
 if(types AND "$ENV{DESTDIR}" STREQUAL "")
     set(prefix "${CMAKE_INSTALL_PREFIX}")
-    cmake_path(NORMAL_PATH prefix)
-    string(REGEX REPLACE "/+$" "" prefix "${prefix}")
+    get_filename_component(prefix "${prefix}" ABSOLUTE)
     if(prefix STREQUAL "$ENV{HOME}/.local" OR prefix STREQUAL "/usr/local" OR prefix STREQUAL "/usr")
         set(data "${prefix}/${UNIAPI_ENTRY_DATADIR}")
         find_program(UNIAPI_UPDATE_MIME update-mime-database)

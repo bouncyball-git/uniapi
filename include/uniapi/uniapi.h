@@ -88,14 +88,14 @@ typedef struct uniapi_options {
     int width, height;          /* the page's area in logical pixels: 1000 x 700 */
     int min_width, min_height;  /* 0: no minimum */
     int resizable;              /* 1 */
-    int keep_aspect_ratio;      /* 0; 1: resizing keeps width:height (Windows, GTK 3 on X11) */
+    int keep_aspect_ratio;      /* 0; 1: resizing keeps width:height (not with GTK 4) */
     int fullscreen;             /* 0 */
     int shared_memory;          /* 1: zero-copy streams, sinks and binary values where supported */
     int activate;               /* 1: take keyboard focus when the window opens */
     const char* host;           /* "uniapi.example" */
     const char* data_directory; /* NULL: a per-user folder named after the executable */
     /* Windows only: extra switches for the web engine (WebView2), space-separated, e.g.
-     * "--proxy-server=host:8080". NULL: none. Ignored on Linux. See
+     * "--proxy-server=host:8080". NULL: none. Ignored on Linux and macOS. See
      * AppOptions::browserArguments in uniapi.hpp. */
     const char* browser_arguments;
     int title_bar;              /* UNIAPI_TITLE_BAR_SYSTEM; or _DARK, _LIGHT (see uniapi_set_title_bar) */
@@ -322,8 +322,8 @@ void uniapi_on_open_files(uniapi_app* app, uniapi_paths_handler handler, void* u
 typedef void (*uniapi_drop_handler)(void* user, const char* const* paths, size_t count, int x, int y);
 void uniapi_on_file_drop(uniapi_app* app, uniapi_drop_handler handler, void* user);
 /* The clipboard's text: handler gets it, or NULL when it holds none; later, on the UI thread
- * (valid while it runs). Set: 0 if the system refused it (also before uniapi_run, except on
- * macOS). */
+ * (valid while it runs). Set: 0 if the system refused it (on Windows, also before
+ * uniapi_run). */
 typedef void (*uniapi_text_handler)(void* user, const char* text);
 void uniapi_clipboard_text(uniapi_app* app, uniapi_text_handler handler, void* user);
 int uniapi_set_clipboard_text(uniapi_app* app, const char* text);
@@ -441,7 +441,7 @@ typedef struct uniapi_window_options {
 void uniapi_window_options_init(uniapi_window_options* options); /* fills in the defaults above */
 /* Opens it (before uniapi_run: with the main window); navigate it to its page. The handle is
  * valid until its on_closed handler has returned (the window is destroyed then) or the app is
- * freed. NULL where the platform can't open more windows yet. */
+ * freed. NULL if it can't be made (uniapi_last_error says why). */
 uniapi_window* uniapi_open_window(uniapi_app* app, const uniapi_window_options* options);
 uniapi_window* uniapi_main_window(uniapi_app* app);
 /* The further windows open now (not the main window), up to max of them into out: how many there
@@ -510,8 +510,7 @@ typedef struct uniapi_screen {
     double scale;
     int primary, current;
 } uniapi_screen;
-/* The desktop's screens, up to max of them into out: how many there are (Linux: 0 before
- * uniapi_run). */
+/* The desktop's screens, up to max of them into out: how many there are. */
 int uniapi_window_screens(const uniapi_window* window, uniapi_screen* out, int max);
 void uniapi_window_set_position(uniapi_window* window, int x, int y);
 void uniapi_window_center(uniapi_window* window);

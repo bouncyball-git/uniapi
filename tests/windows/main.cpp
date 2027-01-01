@@ -109,6 +109,7 @@ uniapi::WindowOptions Options(const std::string& title, bool activate) {
 
 int main() {
     bool keepOpen = true;
+    bool finished = false;  // the checks are done: by hand the window stays open
     bool shared = true;
     for (const std::string& argument : uniapi::arguments()) {
         if (argument == "--exit") {
@@ -339,7 +340,12 @@ int main() {
 #else
         const bool enabledAgain = true;
 #endif
-        checks.Check("a modal window holds the main window until it closes (close(); onClosed; then it is gone)",
+#if defined(_WIN32) || defined(__APPLE__)
+        const char* modalCheck = "a modal window holds the main window until it closes (close(); onClosed; then it is gone)";
+#else
+        const char* modalCheck = "a modal window: close(); onClosed; then it is gone";  // (tests/modal: what it holds)
+#endif
+        checks.Check(modalCheck,
                      ok && disabled && closedLater && enabledAgain && app.windows().size() == 2,
                      std::to_string(disabled) + " " + std::to_string(closedLater) + " " + std::to_string(enabledAgain) + " "
                          + std::to_string(app.windows().size()));
@@ -373,6 +379,7 @@ int main() {
         std::printf("\nwindows: %d passed, %d failed (and one after the app ends)\n", checks.passed, checks.failed);
         std::fflush(stdout);
         app.call("showResults", json::array({checks.lines}));
+        finished = true;
         if (!keepOpen) app.quit();
     };
 
@@ -384,7 +391,7 @@ int main() {
     // A page that never connects must not hang the test.
     int ticks = 0;
     app.every(60s, [&] {
-        if (ticks++ == 0) return;  // the first call comes at once
+        if (ticks++ == 0 || finished) return;  // the first call comes at once
         std::printf("the test didn't finish within 60 s\n");
         checks.failed++;
         app.quit();

@@ -76,6 +76,7 @@ uint64_t SumOf(const std::vector<json>& list, int seq) {
 
 int main() {
     bool keepOpen = true;
+    bool finished = false;  // the checks are done: by hand the window stays open
     bool shared = true;
     for (const std::string& argument : uniapi::arguments()) {
         if (argument == "--exit") {
@@ -266,6 +267,7 @@ int main() {
         std::printf("\npage to page: %d passed, %d failed\n", checks.passed, checks.failed);
         std::fflush(stdout);
         app.call("showResults", json::array({checks.lines}));
+        finished = true;
         if (!keepOpen) app.quit();
     };
 
@@ -277,7 +279,7 @@ int main() {
     // A page that never connects must not hang the test.
     int ticks = 0;
     app.every(60s, [&] {
-        if (ticks++ == 0) return;  // the first call comes at once
+        if (ticks++ == 0 || finished) return;  // the first call comes at once
         std::printf("the test didn't finish within 60 s\n");
         checks.failed++;
         app.quit();

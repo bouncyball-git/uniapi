@@ -70,7 +70,7 @@ programs=(hello hello_c uniapi_stream uniapi_pagestream uniapi_notify uniapi_tra
 # left alone.
 webkit_names=(WebKitCache CacheStorage applications offlineapps localstorage databases storage
               indexeddb mediakeys hsts-storage.sqlite deviceidhashsalts itp
-              resourceloadstatistics serviceworkers cookies.sqlite)
+              resourceloadstatistics serviceworkers cookies.sqlite HSTS)
 # macOS's WebKit: WebsiteData (the default profile), WebsiteDataStore (those named by
 # AppOptions::dataDirectory) and, in the cache folder, WebKit.
 if [[ "$(uname -s)" == Darwin ]]; then
@@ -126,6 +126,7 @@ absolute() {
 }
 # Absolute paths (relative ones are relative to the current folder).
 build_dir="$(absolute "$build_dir")"
+prefix="${prefix/#\~/$HOME}"  # --prefix=~/.local: the shell doesn't expand ~ after =
 prefix="$(absolute "$prefix")"
 
 step() { printf '\033[36m==> %s\033[0m\n' "$*"; }

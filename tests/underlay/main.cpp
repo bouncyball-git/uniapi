@@ -87,6 +87,7 @@ void Checks::Pixel(const std::string& name, Rgb seen, Rgb wanted) {
 
 int main() {
     bool keepOpen = true;
+    bool finished = false;  // the checks are done: by hand the window stays open
     for (const std::string& argument : uniapi::arguments()) {
         if (argument == "--exit") {
             keepOpen = false;
@@ -193,6 +194,7 @@ int main() {
         std::printf("\nunderlay: %d passed, %d failed\n", checks.passed, checks.failed);
         std::fflush(stdout);
         app.call("showResults", json::array({checks.lines}));
+        finished = true;
         if (!keepOpen) app.quit();
     };
 
@@ -203,7 +205,7 @@ int main() {
     };
     int ticks = 0;
     app.every(60s, [&] {
-        if (ticks++ == 0) return;
+        if (ticks++ == 0 || finished) return;
         std::printf("the test didn't finish within 60 s\n");
         checks.failed++;
         app.quit();

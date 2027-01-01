@@ -514,11 +514,7 @@ public:
     // monitors of different scales has one: its own). A position is the window rectangle's
     // top-left corner (GetWindowRect: with Windows 10's invisible resize borders, so what
     // SetPosition takes Position gives back).
-    UINT Dpi() const {
-        HWND window = window_;
-        return window ? GetDpiForWindow(window) : GetDpiForSystem();
-    }
-    static int ToLogical(LONG physical, UINT dpi) { return int((int64_t(physical) * 96 + dpi / 2) / dpi); }
+    static int ToLogical(LONG physical, UINT dpi) { return MulDiv(physical, 96, int(dpi)); }  // rounds also left of 0
 
     Size CurrentSize() const override {
         HWND window = window_;
@@ -704,12 +700,12 @@ public:
     HICON BigIcon() const { return bigIcon_; }
     HICON SmallIcon() const { return smallIcon_; }
 
-    // Closes it without asking onCloseRequested (its WM_CLOSE knows: closeAsked_).
     // WebView2's DevTools window (what F12 opens); nothing without AppOptions::devTools.
     void OpenDevTools() override {
         if (webview_ && setup_.devTools) webview_->OpenDevToolsWindow();
     }
 
+    // Closes it without asking onCloseRequested (its WM_CLOSE knows: closeAsked_).
     void Close() override {
         HWND window = window_;
         if (!window) return;
@@ -910,9 +906,12 @@ public:
         windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         // The program's own icon (its first icon resource: what Explorer and the taskbar show;
         // CMake's uniapi_icon() puts one there) in every window's title bar, unless setIcon
-        // gives the window another.
-        ProgramIcons icons;
-        EnumResourceNamesW(windowClass.hInstance, RT_GROUP_ICON, LoadFirstIcon, reinterpret_cast<LONG_PTR>(&icons));
+        // gives the window another. Loaded once: the window class keeps them.
+        static const ProgramIcons icons = [] {
+            ProgramIcons found;
+            EnumResourceNamesW(GetModuleHandleW(nullptr), RT_GROUP_ICON, LoadFirstIcon, reinterpret_cast<LONG_PTR>(&found));
+            return found;
+        }();
         windowClass.hIcon = icons.big;
         windowClass.hIconSm = icons.little;
         programIcons_ = icons;  // also the notification's
@@ -962,7 +961,6 @@ public:
     const std::wstring& Origin() const { return origin_; }
     HWND MainHandle() const { return main_ ? main_->Handle() : nullptr; }
     WebWindow& Main() { return *main_; }
-    ICoreWebView2Environment* Environment() const { return environment_.Get(); }
     void Register(WebWindow* window) { others_.push_back(window); }
     void Unregister(WebWindow* window) { others_.erase(std::remove(others_.begin(), others_.end(), window), others_.end()); }
 
@@ -1370,7 +1368,7 @@ public:
     // The window a dialog belongs to: the active one if it is ours, else the main window.
     HWND DialogOwner() const {
         HWND active = GetActiveWindow();
-        if (active == MainHandle()) return active;
+        if (!active || active == MainHandle()) return MainHandle();
         for (WebWindow* window : others_) {
             if (window->Handle() == active) return active;
         }

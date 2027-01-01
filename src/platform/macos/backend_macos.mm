@@ -484,7 +484,6 @@ public:
     bool Created() const { return created_; }
     const Setup& GetSetup() const { return setup_; }
     NSWindow* Handle() const { return window_; }
-    WKWebView* View() const { return view_; }
 
     void ReportReady() {
         if (events_.onReady) events_.onReady(false);  // no shared memory on macOS
@@ -605,7 +604,7 @@ public:
         if (!window_ || !hasNormalFrame_) {
             const Size size = CurrentSize();
             const std::optional<Point> point = Position();
-            return {point ? point->x : 0, point ? point->y : 0, size.width, size.height, true};
+            return {point ? point->x : 0, point ? point->y : 0, size.width, size.height, point.has_value()};
         }
         const NSRect content = [window_ contentRectForFrameRect:normalFrame_];
         const NSPoint topLeft = TopLeft(normalFrame_);
@@ -1039,7 +1038,7 @@ public:
         main_->ReportReady();  // the core navigates now
         if (!main_->Handle()) return 0;  // closed from onReady
         gRunning = this;
-        [NSApp run];  // until the main window closes (OnMainClosed)
+        [NSApp run];  // until the main window closes (StopLoop)
         if (gRunning == this) gRunning = nullptr;
         running_ = false;
         return 0;

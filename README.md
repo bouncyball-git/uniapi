@@ -165,6 +165,7 @@ This builds the `uniapi` static library and, in `build/` (names without `.exe` o
   [Notifications](#notifications).
 - `uniapi_tray.exe`: an icon in the tray with a menu (`examples/uniapi_tray`); closing the
   window hides it; see [The tray](#the-tray-uniapi_tray-trayincludeuniapitrayhpp).
+- `uniapi_underlay.exe`: a native layer under the page (`examples/uniapi_underlay`).
 - `uniapi_test.exe` and `uniapi_test_c.exe`: the tests; `uniapi_checker.exe` and
   `uniapi_checker_c.exe`: the checks by hand; `uniapi_latency.exe`: how long messages take
   between C++ and the page, and C++'s answer to a click (see [Testing](#testing)).
@@ -174,7 +175,7 @@ loader linked statically).
 
 | CMake option | Default | Effect |
 |---|---|---|
-| `UNIAPI_BUILD_EXAMPLES` | `ON` | Build the examples: `hello`, `hello_c`, `uniapi_stream`, `uniapi_pagestream`, `uniapi_logo`, `uniapi_notify` and `uniapi_tray`. |
+| `UNIAPI_BUILD_EXAMPLES` | `ON` | Build the examples: `hello`, `hello_c`, `uniapi_stream`, `uniapi_pagestream`, `uniapi_logo`, `uniapi_notify`, `uniapi_tray` and `uniapi_underlay`. |
 | `UNIAPI_BUILD_TESTS` | `ON` | Build the tests (registered with CTest), the two checker apps and the latency probe. |
 | `UNIAPI_BUILD_TOOLS` | `ON` | Build `uniapi-release`, which makes the releases for [the updater](#the-updater-uniapi_updater-updaterincludeuniapiupdaterhpp). |
 | `CMAKE_OSX_DEPLOYMENT_TARGET` | `14.0` | macOS only: the oldest macOS the programs run on (14 or later). |
@@ -342,7 +343,7 @@ installs an app so it runs from wherever it is installed (`cmake --install build
 |---|---|
 | Windows | `<prefix>/bin/<app>.exe`, nothing else: pages and the WebView2 loader are compiled in |
 | Linux | `<prefix>/bin/<app>`, plus the shared-memory extension in `<prefix>/lib/<app>/uniapi-webext/` (`<dir>/../lib/...` for another `DESTINATION`), where the app looks for it; and the desktop entry `<prefix>/share/applications/<app>.desktop` with its icon in `<prefix>/share/icons/hicolor/` (`scalable/apps/<app>.svg` or `256x256/apps/<app>.png`) |
-| macOS | `<prefix>/<NAME>.app` (`DESTINATION` defaults to `.` here): the program in `Contents/MacOS/<app>`, an `Info.plist` (`BUNDLE_ID`, default `org.uniapi.<app>`; `VERSION`, default 1.0) and the icon, `Contents/Resources/<app>.icns`, made from `ICON` during the build. The bundle is signed ad hoc (`codesign -`) after installing |
+| macOS | `<prefix>/<NAME>.app` (`DESTINATION` defaults to `.` here): the program in `Contents/MacOS/<app>`, an `Info.plist` (`BUNDLE_ID`, default `org.uniapi.<app>`, with `-` for characters other than letters, digits, `.` and `-`; `VERSION`, default 1.0) and the icon, `Contents/Resources/<app>.icns`, made from `ICON` during the build. The bundle is signed ad hoc (`codesign -`) after installing |
 
 `DESTINATION .` makes a self-contained folder instead (on Linux the extension goes to
 `uniapi-webext/` next to the executable, and there is no desktop entry).
@@ -411,9 +412,11 @@ ctest --test-dir build --output-on-failure
 ```
 
 This runs `uniapi_test --exit` and `uniapi_test_c --exit`, each with shared memory and
-with the fetch fallback, `uniapi_windows_test --exit` (Windows; both modes too: further
-windows, their pages, calls, events, streams, a modal window, closing), `uniapi_lifecycle_test
---exit` (hiding and showing windows with their pages working, closing by the user asking
+with the fetch fallback, `uniapi_windows_test --exit` (both modes too: further
+windows, their pages, calls, events, streams, a modal window, closing),
+`uniapi_pagetopage_test --exit` (both modes too: a sink reaching another window's page),
+`uniapi_underlay_test --exit` (a native layer under the page),
+`uniapi_lifecycle_test --exit` (hiding and showing windows with their pages working, closing by the user asking
 `onCloseRequested`, `close()` and `quit()` not asking; on Windows and macOS a hidden modal
 window not holding the main one; on macOS Quit asking), `uniapi_desktop_test --exit` (the
 clipboard both ways, as other programs see it; links and new windows going outside; a `file:`
@@ -429,8 +432,8 @@ drop, and not when they are let go elsewhere; on a hidden X screen of its own, s
 an unknown field, and the default letting them through), `uniapi_permissions_test --exit`
 (`allow()`: what each page may use, and a page that changes its address, rewrites itself or
 comes Back under another's name keeping its own rights), `uniapi_tray_test --exit` (icons in the real tray, their menus chosen through the platform
-where it can be driven, `remove()` and the App's end taking them away, the C API; it passes
-saying so where the desktop has no tray), `uniapi_updater_files_test` (no window: releases and
+where it can be driven, `remove()` and the App's end taking them away, the C API; it is skipped
+where the desktop has no tray), `uniapi_updater_files_test` (no window: releases and
 archives to take or refuse, and the swap with the process ended before every change it makes) and
 `uniapi_updater_test` (real apps that update themselves from a server on this machine, also
 to a version that doesn't come up; ctest gives it its arguments; passed on Linux, Windows and
@@ -445,7 +448,7 @@ backpressure, replacing a stream, sinks (every byte the page writes checked in C
 backpressure, a release from another thread, replacing, a reload, the upload fallback, and a
 speed comparison with `Bytes`), DOM command lists, a page reload and the fallback when
 shared memory doesn't reach the page. The C API test is a C program that calls every function
-in `uniapi.h` that can run unattended (all but `uniapi_alert` and the two file dialogs). A run
+in `uniapi.h` that can run unattended (all but `uniapi_alert` and the file dialogs). A run
 takes about a second (the API test about 3 s on Windows; about 1.5 s on Linux). On a brand-new
 WebView2 profile (a new machine, a deleted or renamed profile folder), quick runs take a few
 seconds longer: the engine keeps downloading its components after each run until one run
@@ -1370,6 +1373,7 @@ examples/uniapi_pagestream/  the same benchmark page to page (Sink::addWindow)
 examples/uniapi_logo/    the logo's versions and sizes on changing backgrounds
 examples/uniapi_notify/  a notification from C++ (the app's name and icon as the desktop shows them)
 examples/uniapi_tray/    an icon in the tray with a menu; closing the window hides it
+examples/uniapi_underlay/  a native layer under the page (Direct3D 11, Metal, OpenGL)
 doc/logo/                the logo: make.py (its source), SVGs (uniapi-name*.svg: with its name; tagline.svg), PNGs, uniapi.ico, colors.json, name.json/.js, name-fit.js
 tests/selftest/          API test (uniapi_test), C++20 (run with ctest)
 tests/c_api/             C API test, in C (run with ctest)
@@ -1377,6 +1381,8 @@ tests/windows/           windows test: further windows (run with ctest)
 tests/pagetopage/        page-to-page test: a sink reaching another window's page (run with ctest)
 tests/lifecycle/         lifecycle test: hiding, showing, closing, the developer tools (run with ctest)
 tests/desktop/           desktop test: clipboard, links, drops, one instance, the .exe's details (run with ctest)
+tests/underlay/          underlay test: a native layer under the page (run with ctest)
+tests/embed/             embed test: what uniapi_embed() writes, also cross-compiling (run with ctest)
 tests/icon/              icon test: what uniapi_icon() writes into a Windows program (cmake -P, run with ctest)
 tests/placement/         placement test: position, size, state, remembered (run with ctest)
 tests/trayicon/          tray test: icons, menus, removal, the C API (run with ctest)

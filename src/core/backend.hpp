@@ -5,8 +5,9 @@
 #pragma once
 
 // The seam between the platform-independent core (app.cpp) and one platform's window and
-// web view. Each platform implements Backend once: Windows in platform/windows/, Linux
-// (WebKitGTK) in platform/linux/. Everything crossing this interface is UTF-8.
+// web view. Each platform implements Backend once: Windows in platform/windows/, macOS in
+// platform/macos/, Linux (WebKitGTK) in platform/linux/. Everything crossing this interface is
+// UTF-8.
 
 #include <uniapi/uniapi.hpp>
 
@@ -169,14 +170,9 @@ public:
     virtual bool SetAlwaysOnTop(bool on) = 0;      // false where the platform can't (GTK 4, Wayland)
     virtual bool IsAlwaysOnTop() const = 0;
     // The program's native layer under the page (Window::setUnderlay); nullptr removes it. Kept
-    // and set once the window exists. False for an object the platform doesn't take, or a
-    // platform without it.
-    virtual bool SetUnderlay(void* native) {
-        (void)native;
-        return false;
-    }
-    // The desktop's screens, the one this window is on marked current (none before it exists);
-    // empty where the platform can't say yet (GTK before Run()).
+    // and set once the window exists. False for an object the platform doesn't take.
+    virtual bool SetUnderlay(void* native) = 0;
+    // The desktop's screens, the one this window is on marked current (none before it exists).
     virtual std::vector<Screen> Screens() const = 0;
 };
 
@@ -218,13 +214,10 @@ public:
     virtual Bounds NormalBounds() const = 0;
     virtual bool SetAlwaysOnTop(bool on) = 0;
     virtual bool IsAlwaysOnTop() const = 0;
-    virtual bool SetUnderlay(void* native) {  // the main window's, as BackendWindow's
-        (void)native;
-        return false;
-    }
+    virtual bool SetUnderlay(void* native) = 0;       // the main window's, as BackendWindow's
     virtual std::vector<Screen> Screens() const = 0;  // the main window's, as BackendWindow's
     // The screens' work areas (without menu bar, Dock, taskbar); empty where windows can't be
-    // placed (Wayland, GTK 4) and, on Linux, before Run() (no display yet).
+    // placed (Wayland, GTK 4).
     virtual std::vector<Rect> ScreenAreas() const = 0;
     // The web engine the pages run in and its version ("" while not known: on Windows until
     // Run() has started WebView2).
@@ -241,13 +234,9 @@ public:
     virtual void Notify(const Notification& notification, std::function<void(const std::string& error)> done) = 0;
     virtual std::optional<std::string> SaveFileDialog(const SaveDialogOptions& options) = 0;
     virtual std::vector<std::string> OpenFileDialog(const OpenDialogOptions& options) = 0;
-    // A further window (App::openWindow); before Run(), it opens with the main window. nullptr
-    // where the platform can't open more windows yet. (Not "CreateWindow": a Windows macro.)
-    virtual std::unique_ptr<BackendWindow> OpenWindow(const WindowOptions& options, BackendEvents events) {
-        (void)options;
-        (void)events;
-        return nullptr;
-    }
+    // A further window (App::openWindow); before Run(), it opens with the main window. (Not
+    // "CreateWindow": a Windows macro.)
+    virtual std::unique_ptr<BackendWindow> OpenWindow(const WindowOptions& options, BackendEvents events) = 0;
 };
 
 std::unique_ptr<Backend> CreateBackend(const AppOptions& options, BackendEvents events);

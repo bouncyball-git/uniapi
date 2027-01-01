@@ -390,8 +390,13 @@ int main() {
         if (canPlace) {
             const bool taken = app.setPlacement("{\"x\":-100000,\"y\":-100000,\"width\":600,\"height\":400,\"hasPosition\":true}");
             const bool landed = co_await WaitFor(app, [&] {
-                const auto p = app.position();
-                return p && p->x > -2000 && p->y > -2000;
+                const auto p = app.position();  // centred: the middle of a screen's (near it: panels)
+                const uniapi::Size size = app.size();
+                if (!p || !Near(size.width, 600) || !Near(size.height, 400)) return false;
+                for (const uniapi::Screen& s : app.screens()) {
+                    if (std::abs(p->x + size.width / 2 - (s.x + s.width / 2)) < 100 && std::abs(p->y + size.height / 2 - (s.y + s.height / 2)) < 100) return true;
+                }
+                return false;
             });
             checks.Check("a placement off every screen lands on one (centred)", taken && landed, Text(app.position()));
         }

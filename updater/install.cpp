@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <fstream>
-#include <set>
 #include <stdexcept>
 
 namespace uniapi::updater {

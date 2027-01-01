@@ -187,6 +187,8 @@ int main() {
 
     auto flow = [&]() -> uniapi::Task<> {
         auto settle = [&] { return app.sleep(300ms); };  // a moment for the window system
+        // A window first shown waits for its page to be drawn: on a busy machine longer than that.
+        auto appears = [&](const std::string& title) { return WaitFor(app, [title] { return OnScreen(title) != 0; }, 5s); };
         std::string detail;
 
         // 1. Started hidden: the main window's page connected (that started this) and works.
@@ -201,6 +203,7 @@ int main() {
         // 2. show(), hide(), show(): on and off the screen, the page connected and working throughout.
         app.show();
         co_await settle();
+        co_await appears(kTitle);
         ok = Shown(kTitle, app.visible(), true, detail);
         echoed = co_await Echo(app, 2);
         checks.Check("show(): a window started hidden appears; its page still answers", ok && echoed, detail);
@@ -212,6 +215,7 @@ int main() {
                      ok && app.connected() && echoed, detail);
         app.show();
         co_await settle();
+        co_await appears(kTitle);
         ok = Shown(kTitle, app.visible(), true, detail);
         checks.Check("show() again: the window is back", ok, detail);
 
@@ -222,6 +226,7 @@ int main() {
         };
         early.window->show();
         co_await settle();
+        co_await appears(early.title);
         ok = Shown(early.title, early.window->visible(), true, detail);
         checks.Check("show(): a further window that opened hidden appears", ok, detail);
         early.window->close();
@@ -241,6 +246,7 @@ int main() {
         checks.Check("a hidden window's page calling app.show() leaves it hidden", ok && stillHidden, detail);
         ready.window->show();
         co_await settle();
+        co_await appears(ready.title);
         ok = Shown(ready.title, ready.window->visible(), true, detail);
         checks.Check("show() then shows it (its page drawn)", ok, detail);
         ready.window->close();

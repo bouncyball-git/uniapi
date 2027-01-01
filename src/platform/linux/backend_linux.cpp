@@ -93,7 +93,7 @@ std::vector<std::string> arguments() {
 
 namespace {
 
-// Whether GTK has been started (by run(), or by a dialog or alert() before it). From then on
+// Whether GTK has been started (by the App, or by a dialog or alert() before it). From then on
 // GTK's helper threads may read the environment, so setenv() is no longer safe.
 bool gtkStarted = false;
 
@@ -561,13 +561,21 @@ bool ApplyGeometryHints(GtkWindow* window, const Options& options, bool large = 
 // backgroundColor (0xRRGGBB, or -1: the theme's): the window's own background (what shows until
 // the page has drawn, see HidePage) and the web view's (through a page with no background, and
 // at its edges while resizing). The window's is a style class of its own, in a provider for the
-// whole display.
+// whole display, one for each colour used.
 void ApplyBackground(GtkWidget* window, WebKitWebView* view, int rgb) {
     if (rgb < 0 || !window || !view) return;
     const GdkRGBA color = {((rgb >> 16) & 0xff) / 255.0f, ((rgb >> 8) & 0xff) / 255.0f, (rgb & 0xff) / 255.0f, 1.0f};
     webkit_web_view_set_background_color(view, &color);
     char name[32];
     std::snprintf(name, sizeof name, "uniapi-background-%06x", rgb);
+#ifdef UNIAPI_GTK4
+    gtk_widget_add_css_class(window, name);
+#else
+    gtk_style_context_add_class(gtk_widget_get_style_context(window), name);
+#endif
+    static std::vector<int> provided;
+    if (std::find(provided.begin(), provided.end(), rgb) != provided.end()) return;
+    provided.push_back(rgb);
     char css[96];
     std::snprintf(css, sizeof css, "window.%s { background-color: #%06x; }", name, rgb);
     GtkCssProvider* provider = gtk_css_provider_new();
@@ -577,12 +585,10 @@ void ApplyBackground(GtkWidget* window, WebKitWebView* view, int rgb) {
     G_GNUC_END_IGNORE_DEPRECATIONS
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(window), GTK_STYLE_PROVIDER(provider),
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    gtk_widget_add_css_class(window, name);
 #else
     gtk_css_provider_load_from_data(provider, css, -1, nullptr);
     gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(window), GTK_STYLE_PROVIDER(provider),
                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    gtk_style_context_add_class(gtk_widget_get_style_context(window), name);
 #endif
     g_object_unref(provider);
 }
@@ -2039,15 +2045,16 @@ public:
         }
 #endif
         placement_.ApplyPending();  // minimize(), maximize() before it existed
-        underlay_.Attach(window_, webview_, ColorValue(options_.backgroundColor), [this](int w, int h) {
-            if (events_.onUnderlayResized) events_.onUnderlayResized(w, h);
-        });  // a widget set before the window existed goes in now (Window::setUnderlay)
-        gtk_widget_grab_focus(view);  // keyboard shortcuts work without a click
-        // Minimum size of the page's area (the view), like width/height.
+        // Minimum size of the page's area (the view), like width/height. Before the underlay,
+        // whose overlay takes it over (GTK 3).
         if (options_.minWidth > 0 || options_.minHeight > 0) {
             gtk_widget_set_size_request(view, options_.minWidth > 0 ? options_.minWidth : -1,
                                         options_.minHeight > 0 ? options_.minHeight : -1);
         }
+        underlay_.Attach(window_, webview_, ColorValue(options_.backgroundColor), [this](int w, int h) {
+            if (events_.onUnderlayResized) events_.onUnderlayResized(w, h);
+        });  // a widget set before the window existed goes in now (Window::setUnderlay)
+        gtk_widget_grab_focus(view);  // keyboard shortcuts work without a click
 
         CreateWindows();  // the further windows opened before run()
 
@@ -2671,7 +2678,7 @@ public:
     std::unique_ptr<BackendWindow> OpenWindow(const WindowOptions& options, BackendEvents events) override;
 
     // The clipboard's text. Reading is asynchronous (GTK 4's always; GTK 3's when another app
-    // owns the clipboard). Before run() there is no display: nothing, and set fails.
+    // owns the clipboard). Without a display: nothing, and set fails.
     void ClipboardText(std::function<void(std::optional<std::string>)> done) override {
         if (!gtkStarted || !gdk_display_get_default()) {
             done(std::nullopt);
@@ -3200,14 +3207,14 @@ public:
         }
 #endif
         placement_.ApplyPending();
+        if (options_.minWidth > 0 || options_.minHeight > 0) {  // before the underlay, as the main window's
+            gtk_widget_set_size_request(view, options_.minWidth > 0 ? options_.minWidth : -1,
+                                        options_.minHeight > 0 ? options_.minHeight : -1);
+        }
         underlay_.Attach(window_, webview_, ColorValue(options_.backgroundColor), [this](int w, int h) {
             if (events_.onUnderlayResized) events_.onUnderlayResized(w, h);
         });  // a widget set before the window existed goes in now (Window::setUnderlay)
         gtk_widget_grab_focus(view);
-        if (options_.minWidth > 0 || options_.minHeight > 0) {
-            gtk_widget_set_size_request(view, options_.minWidth > 0 ? options_.minWidth : -1,
-                                        options_.minHeight > 0 ? options_.minHeight : -1);
-        }
 
         if (backend_.TryShared()) {
             // Its own web process (or a shared one) answers the extension's handshake for this view.

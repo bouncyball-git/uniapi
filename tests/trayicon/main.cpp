@@ -9,7 +9,7 @@
 // dbusmenu "clicked" event over D-Bus; Windows: the tray's side only, as Windows builds the menu
 // when it opens); a separator or a disabled item runs nothing; a menu set again is what counts;
 // remove() takes an icon away, and so does the App ending; the C API's tray works too. Exits with
-// 0 when every check passes, and when the desktop has no tray (inconclusive: nothing to check).
+// 0 when every check passes, 3 when the desktop has no tray (inconclusive: nothing to check).
 //
 //   uniapi_tray_test          keeps the window and the icon, to try the menu by hand
 //   uniapi_tray_test --exit   ends when done, the window hidden throughout (ctest)
@@ -90,7 +90,7 @@ int main() {
     }
     if (!uniapi::tray::available()) {
         std::printf("trayicon: this desktop has no tray (no StatusNotifierWatcher): inconclusive, nothing to check\n");
-        return 0;
+        return 3;
     }
 
     // Made through the C API, so the C tray can use it too.

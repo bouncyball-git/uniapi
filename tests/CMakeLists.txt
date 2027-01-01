@@ -191,7 +191,7 @@ uniapi_embed(uniapi_latency latency_web "${CMAKE_CURRENT_SOURCE_DIR}/latency/web
 # The tray test: icons in the real tray (macOS's menu bar, Windows' notification area, the Linux
 # host's StatusNotifierWatcher), their menus chosen through the platform where it can be driven,
 # remove() and the App's end taking them away, and the C API. Without a tray (stock GNOME) it
-# says so and passes: nothing to check.
+# says so and is skipped: nothing to check.
 add_executable(uniapi_tray_test trayicon/main.cpp)
 uniapi_icon(uniapi_tray_test)
 set_target_properties(uniapi_tray_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -200,7 +200,7 @@ target_include_directories(uniapi_tray_test PRIVATE "${PROJECT_SOURCE_DIR}/src" 
 target_compile_features(uniapi_tray_test PRIVATE cxx_std_20)  # its flow is a coroutine
 uniapi_embed(uniapi_tray_test trayicon_web "${CMAKE_CURRENT_SOURCE_DIR}/trayicon/web")
 add_test(NAME tray COMMAND uniapi_tray_test --exit)
-set_tests_properties(tray PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+set_tests_properties(tray PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE SKIP_RETURN_CODE 3)
 
 # The strict calls test: AppOptions::strictCalls refusing an extra argument and an unknown field
 # (strict), and letting them through as before (--loose).

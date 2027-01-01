@@ -18,6 +18,7 @@
 //                                        came; it fetches (a stream) or uploads (a sink)
 //                 missing {sink}         it waits for a sink it wasn't told of: said on stderr if a rule
 //                                        (App::allow) is why
+//                 show                   app.show(): the page is ready to be seen (showWhenReady)
 //                 unshared {transfers: true}   a handout never came: binary values are
 //                                        uploaded and downloaded from now on
 //                 put {sink, id, slot, size, meta, uploads?, data?}   the page filled a sink's
@@ -1045,28 +1046,11 @@ void UiOnly(const App::Impl* program, const char* method) {
     });
 }
 
-// As PostToApp, for a window: fn(window), if the window is still there by then.
-[[gnu::noinline]] void PostToWindow(const std::shared_ptr<Window::Impl>& impl, std::function<void(Window&)> fn) {
-    std::weak_ptr<Window::Impl> weak = impl;
-    PostToUi(*impl->app, [weak, fn = std::move(fn)] {
-        if (const auto w = weak.lock(); w && w->owner) fn(*w->owner);
-    });
-}
-
 // Off the UI thread: fn(app) is posted to it and true says the method should return; on it, false.
 template <typename F>
 bool Elsewhere(const std::shared_ptr<App::Impl>& program, F&& fn) {
     if (!program || OnUiThread(*program)) return false;
     PostToApp(program, std::forward<F>(fn));
-    return true;
-}
-
-// As Elsewhere, for a window: fn(window) on the UI thread, if the window is still there by then.
-template <typename F>
-bool Elsewhere(const std::shared_ptr<Window::Impl>& impl, F&& fn) {
-    App::Impl* program = impl->app.get();
-    if (!program || OnUiThread(*program)) return false;
-    PostToWindow(impl, std::forward<F>(fn));
     return true;
 }
 
@@ -1090,7 +1074,7 @@ struct AsIs {  // keeps a parameter out of template argument deduction (C++20's 
 template <typename R, typename... Params>
 [[gnu::noinline]] void PostCall(const std::shared_ptr<Window::Impl>& impl, R (Window::*method)(Params...),
                                 const typename AsIs<Params>::type&... args) {
-    // One function posted, holding the window weakly (as PostToWindow's), not one inside another.
+    // One function posted, holding the window weakly: it may be gone by then.
     PostToUi(*impl->app, [weak = std::weak_ptr<Window::Impl>(impl), method,
                           kept = std::tuple<typename Kept<Params>::type...>(args...)]() mutable {
         if (const auto w = weak.lock(); w && w->owner) {
@@ -2065,8 +2049,8 @@ std::optional<detail::SavedPlacement> Window::Impl::CurrentPlacement() const {
     return p;
 }
 
-// Before run() the screens may not be known yet (Linux: no display): the position is kept, and
-// the backend checks it against the screens when it makes the window.
+// Where the screens aren't known before run(), the position is kept, and the backend checks it
+// against the screens when it makes the window.
 void Window::Impl::ApplyPlacement(detail::SavedPlacement p) {
     if (!window || closed) return;
     const std::vector<detail::Rect> screens = app->backend ? app->backend->ScreenAreas() : std::vector<detail::Rect>{};
@@ -2215,7 +2199,6 @@ Window& App::openWindow(WindowOptions options) {
     std::unique_ptr<Window> window(new Window(link));
     link->owner = window.get();
     link->own = program.backend->OpenWindow(options, link->Events());
-    if (!link->own) throw std::runtime_error("this platform can't open more windows yet");
     link->window = link->own.get();
     link->dom = &window->stream(std::string(kDomStream), kDomSlotBytes, kDomSlots);
     if (!options.rememberPlacement.empty()) link->RestorePlacement(options.rememberPlacement);
@@ -2284,10 +2267,11 @@ void App::clipboardText(std::function<void(std::optional<std::string>)> done) {
     if (Elsewhere(app_, &App::clipboardText, done)) return;
     detail::Backend* backend = app_->backend.get();
     // Never inside this call, on any platform: posted, then the platform's answer (GTK 4's later).
-    backend->Post([backend, done = std::move(done)]() mutable {
+    backend->Post([backend, weak = std::weak_ptr<App::Impl>(app_), done = std::move(done)]() mutable {
         auto answered = std::make_shared<bool>(false);
-        backend->ClipboardText([answered, done = std::move(done)](std::optional<std::string> text) {
-            if (*answered) return;
+        backend->ClipboardText([answered, weak, done = std::move(done)](std::optional<std::string> text) {
+            const auto program = weak.lock();
+            if (*answered || !program || !program->owner) return;  // (or the App has ended meanwhile)
             *answered = true;
             RunGuarded("a clipboardText callback", [&] { done(std::move(text)); });
         });

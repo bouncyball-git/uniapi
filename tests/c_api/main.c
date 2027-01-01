@@ -6,7 +6,9 @@
 
 /* The C API test: a C program (compiled as C) that drives a real page through uniapi.h and
  * exits with 0 when every check passes. The page half is web/index.html. It calls every C
- * function that can run unattended; the dialogs and uniapi_alert wait for a person, so the
+ * function that can run unattended; the dialogs and uniapi_alert wait for a person, and so do
+ * the handlers for dropped files, a clicked notification and a second launch (set here, never
+ * called; the drop, tray and desktop tests cover the C++ side), so the
  * checker app (tests/checker) covers those by hand. The behaviour behind these functions is
  * the C++ library's, which the C++ self-test checks in depth: this test checks the C layer
  * (arguments, results, memory, errors) and that each function reaches the right C++ one.
@@ -224,6 +226,9 @@ static void bad_json(void* user, const char* args, const uniapi_bytes* bytes, un
 
 static void next(void);
 static void finish(void);
+static int is_wayland(void);
+static int page_size_is(const char* value, int width, int height);
+static void write_dom(void* user, uniapi_dom* dom);
 
 /* A further window (step "A further window"): opened, its page connects, a call into it, then
  * closed by C. */
@@ -270,12 +275,219 @@ static void on_window_closed(void* user) {
     uniapi_post(app, continue_later, NULL); /* out of the window's close event */
 }
 
+/* The further window's own functions: its handlers before the app's, its DOM, size, state. Each
+ * part starts the next; the last loads its page again, and on_window_connect closes it. */
+static int window_echoes, app_echoes;    /* "echo" events: the window's handler, the app's */
+static int window_connects, window_disconnects;
+static int placement_changes;
+static int underlay_sizes;
+static int external_urls;
+static int never_called;                 /* the handlers only a person, or the system, calls */
+static int window_part, window_timer, window_ticks;
+
+static void on_drop(void* user, const char* const* paths, size_t count, int x, int y) {
+    (void)user, (void)paths, (void)count, (void)x, (void)y;
+    ++never_called;
+}
+static void on_second_launch(void* user, const char* const* arguments, size_t count, const char* directory) {
+    (void)user, (void)arguments, (void)count, (void)directory;
+    ++never_called;
+}
+static void on_files(void* user, const char* const* paths, size_t count) {
+    (void)user, (void)paths, (void)count;
+    ++never_called;
+}
+static void on_notification(void* user, const char* id) {
+    (void)user, (void)id;
+    ++never_called;
+}
+static int on_external_url(void* user, const char* url) {
+    (void)user;
+    if (strcmp(url, "https://example.invalid/c-api") == 0) ++external_urls;
+    return 0; /* nothing opens */
+}
+static void on_window_disconnect(void* user, const char* page) {
+    (void)user, (void)page;
+    ++window_disconnects;
+}
+static void on_placement(void* user) {
+    (void)user;
+    ++placement_changes;
+}
+static void on_underlay_size(void* user, int width, int height) {
+    (void)user, (void)width, (void)height;
+    ++underlay_sizes;
+}
+static void on_echo(void* counter, const char* data, const uniapi_bytes* bytes) {
+    (void)data, (void)bytes;
+    ++*(int*)counter;
+}
+/* whose: the JSON it answers with, "window" or "app". */
+static void whose(void* text, const char* args, const uniapi_bytes* bytes, uniapi_reply* reply) {
+    (void)args, (void)bytes;
+    uniapi_reply_resolve(reply, (const char*)text);
+}
+
+static void window_forms(void* user, int ok, const char* value, const uniapi_bytes* bytes);
+
+/* Waits, up to 5 s, until state(window) is wanted, then goes on. */
+static int (*state_asked)(const uniapi_window* window);
+static int state_wanted;
+
+static void wait_for_state(void* user) {
+    const int there = state_asked(window) == state_wanted;
+    (void)user;
+    if (!there && ++window_ticks < 250) return;
+    uniapi_cancel(app, window_timer);
+    window_forms(NULL, there, there ? "" : "the state didn't change within 5 s", NULL);
+}
+
+static void wait_state(int (*state)(const uniapi_window*), int wanted) {
+    state_asked = state;
+    state_wanted = wanted;
+    window_ticks = 0;
+    window_timer = uniapi_every(app, 20, wait_for_state, NULL);
+}
+
+static void window_forms(void* user, int ok, const char* value, const uniapi_bytes* bytes) {
+    char* text;
+    (void)user;
+    (void)bytes;
+    switch (window_part++) {
+    case 0: {
+        unsigned char* data = NULL;
+        uniapi_transfer_pool_info pool;
+        int x = 0, y = 0, on_top, known;
+        uniapi_sink* own;
+        check("uniapi_window_shared_memory: the app's", uniapi_window_shared_memory(window) == uniapi_shared_memory(app), "");
+        text = uniapi_window_shared_bytes(window, 100, &data);
+        check("uniapi_window_shared_bytes and _transfer_pool: memory for that window's page",
+              text && data && uniapi_window_transfer_pool(window, &pool) == 1
+                  && (pool.regions > 0) == (uniapi_shared_memory(app) == 1), uniapi_last_error());
+        uniapi_free(text);
+        own = uniapi_window_sink_create(window, "w-sink", 64, 1);
+        check("uniapi_window_sink_create: a sink for that window's page",
+              own && uniapi_sink_shared(own) == uniapi_shared_memory(app) && uniapi_sink_received(own) == 0, uniapi_last_error());
+        check("uniapi_sink_add_window: a sink's slots reach the window too; not its own window",
+              uniapi_sink_add_window(sink, window) == 1 && uniapi_sink_add_window(own, window) == 0, uniapi_last_error());
+        uniapi_sink_remove_window(sink, window);
+        uniapi_window_set_title(window, "uniapi C API test: renamed");
+        uniapi_window_set_title_bar(window, UNIAPI_TITLE_BAR_DARK);
+        uniapi_window_set_title_bar(window, UNIAPI_TITLE_BAR_SYSTEM);
+        check("uniapi_window_set_icon refuses bytes that aren't a PNG",
+              uniapi_window_set_icon(window, (const unsigned char*)"not a png", 9) == 0, "");
+        on_top = uniapi_window_set_always_on_top(window, 1);
+        check("uniapi_window_always_on_top says what _set_always_on_top could do", uniapi_window_always_on_top(window) == on_top, "");
+        uniapi_window_set_always_on_top(window, 0);
+        known = uniapi_window_position(window, &x, &y);
+        uniapi_window_set_position(window, x + 10, y + 10); /* the placement test checks where it goes */
+        uniapi_window_center(window);
+        check("uniapi_window_position: known or not, as before, after _set_position and _center",
+              uniapi_window_position(window, &x, &y) == known, "");
+        uniapi_window_on_underlay_resized(window, on_underlay_size, NULL);
+        check("uniapi_window_set_underlay: NULL, no layer; no size told without one",
+              uniapi_window_set_underlay(window, NULL) == 1 && underlay_sizes == 0, uniapi_last_error());
+        uniapi_window_on_file_drop(window, on_drop, NULL);
+        uniapi_window_on_placement_changed(window, on_placement, NULL);
+        uniapi_window_on_disconnect(window, on_window_disconnect, NULL);
+
+        uniapi_on(app, "echo", on_echo, &app_echoes);
+        uniapi_expose(app, "whose", whose, (void*)"\"app\"");
+        check("uniapi_window_on and _expose", uniapi_window_on(window, "echo", on_echo, &window_echoes) == 1
+                  && uniapi_window_expose(window, "whose", whose, (void*)"\"window\"") == 1, uniapi_last_error());
+        check("uniapi_window_send_dom sends a list", uniapi_window_send_dom(window, write_dom, NULL), uniapi_last_error());
+        check("uniapi_window_emit", uniapi_window_emit(window, "note", "{\"n\": 3}") == 1, uniapi_last_error());
+        uniapi_window_call(window, "tryWindow", NULL, window_forms, NULL);
+        break;
+    }
+    case 1: {
+        double n = 0;
+        text = ok ? uniapi_json_get_string(value, "/whose") : NULL;
+        check("the window's own function and event handler come before the app's",
+              text && strcmp(text, "window") == 0 && window_echoes == 1 && app_echoes == 0, value);
+        uniapi_free(text);
+        text = ok ? uniapi_json_get_string(value, "/dom") : NULL;
+        check("its page got uniapi_window_send_dom's list and uniapi_window_emit's event",
+              text && strcmp(text, "written from C") == 0 && uniapi_json_get_number(value, "/note", &n) && n == 3, value);
+        uniapi_free(text);
+        uniapi_window_off(window, "echo");
+        uniapi_window_unexpose(window, "whose");
+        uniapi_window_call(window, "tryWindow", NULL, window_forms, NULL);
+        break;
+    }
+    case 2:
+        text = ok ? uniapi_json_get_string(value, "/whose") : NULL;
+        check("uniapi_window_off and _unexpose: the app's take over",
+              text && strcmp(text, "app") == 0 && window_echoes == 1 && app_echoes == 1, value);
+        uniapi_free(text);
+        uniapi_off(app, "echo");
+        uniapi_unexpose(app, "whose");
+        uniapi_window_call(window, "tryWindow", NULL, window_forms, NULL);
+        break;
+    case 3:
+        text = ok ? uniapi_json_get_string(value, "/whose") : NULL;
+        check("uniapi_off and uniapi_unexpose: nobody hears the event, the call is rejected",
+              text && strncmp(text, "rejected", 8) == 0 && window_echoes == 1 && app_echoes == 1, value);
+        uniapi_free(text);
+        uniapi_window_set_fullscreen(window, 1);
+        check("uniapi_window_set_fullscreen(1): uniapi_window_fullscreen says 1", uniapi_window_fullscreen(window) == 1, "");
+        uniapi_window_call(window, "waitForFullScreen", "[true]", window_forms, NULL);
+        break;
+    case 4:
+        uniapi_window_set_fullscreen(window, 0);
+        check("uniapi_window_set_fullscreen(0): uniapi_window_fullscreen says 0", uniapi_window_fullscreen(window) == 0, "");
+        uniapi_window_call(window, "waitForSize", "[320, 200]", window_forms, NULL);
+        break;
+    case 5:
+        check("...and it has its size back", ok && page_size_is(value, 320, 200), value);
+        uniapi_window_set_size(window, 360, 240);
+        uniapi_window_call(window, "waitForSize", "[360, 240]", window_forms, NULL);
+        break;
+    case 6:
+        check("uniapi_window_set_size gives its page that size", ok && page_size_is(value, 360, 240), value);
+        uniapi_window_maximize(window);
+        wait_state(uniapi_window_maximized, 1);
+        break;
+    case 7:
+        check("uniapi_window_maximize: uniapi_window_maximized says 1", ok, value);
+        uniapi_window_restore(window);
+        wait_state(uniapi_window_maximized, 0);
+        break;
+    case 8:
+        check("uniapi_window_restore: it says 0", ok, value);
+        check("uniapi_window_on_placement_changed: told of it", placement_changes > 0, "");
+        if (is_wayland()) { /* not every version is told, or can undo it: the placement test */
+            printf("  n/a   uniapi_window_minimize, then _restore (Wayland)\n");
+            window_part = 10;
+            window_forms(NULL, 1, "", NULL);
+            break;
+        }
+        uniapi_window_minimize(window);
+        wait_state(uniapi_window_minimized, 1);
+        break;
+    case 9:
+        check("uniapi_window_minimize: uniapi_window_minimized says 1", ok, value);
+        uniapi_window_restore(window);
+        wait_state(uniapi_window_minimized, 0);
+        break;
+    case 10:
+        if (!is_wayland()) check("uniapi_window_restore: it says 0", ok, value);
+        uniapi_window_call(window, "leaveForAnotherSite", NULL, window_forms, NULL);
+        break;
+    default:
+        check("uniapi_on_external_url: a link to another site asks, and nothing opens", external_urls == 1, value);
+        check("nobody dropped a file, clicked a notification or started the app again", never_called == 0, "");
+        uniapi_window_navigate(window, "/index.html?window=again"); /* on_window_connect closes it */
+        break;
+    }
+}
+
 static void on_window_who(void* user, int ok, const char* value, const uniapi_bytes* bytes) {
     (void)user;
     (void)bytes;
     check("uniapi_sender in the app's handler: the further window, whose page called", ok && strcmp(value, "\"further\"") == 0,
           value);
-    uniapi_window_close(window);
+    window_forms(NULL, 1, "", NULL);
 }
 
 static void on_window_add(void* user, int ok, const char* value, const uniapi_bytes* bytes) {
@@ -291,6 +503,12 @@ static void on_window_connect(void* user, const char* page) {
     (void)user;
     uniapi_stream* both;
     int hidden, shown, hidden_again, shown_again;
+    if (++window_connects == 2) { /* window_forms loaded its page again */
+        check("uniapi_window_navigate and _on_disconnect: its page went away once, and connects again",
+              window_disconnects == 1, "");
+        uniapi_window_close(window);
+        return;
+    }
     check("a further window's page connects (uniapi_window_on_connect)",
           strcmp(page, "c-api") == 0 && uniapi_window_connected(window), page);
     {
@@ -770,7 +988,9 @@ static void next(void) {
             check("uniapi_web_engine: a name and a version of numbers", got == 1 && engine.name[0] != '\0' && numbers,
                   engine.version);
         }
-        uniapi_show(app);  /* already shown: in front again (no focus taken under --exit), no harm */
+        uniapi_hide(app);
+        check("uniapi_hide: uniapi_visible says 0", uniapi_visible(app) == 0, "");
+        uniapi_show(app);  /* shown again, in front (no focus taken under --exit) */
         uniapi_set_title_bar(app, UNIAPI_TITLE_BAR_DARK);
         {
             const int dark = uniapi_title_bar(app);
@@ -1070,6 +1290,11 @@ int main(void) {
     uniapi_on_connect(app, on_connect, NULL);
     uniapi_on_disconnect(app, on_disconnect, NULL);
     uniapi_on_close_requested(app, on_main_close_requested, NULL);
+    uniapi_on_external_url(app, on_external_url, NULL);
+    uniapi_on_file_drop(app, on_drop, NULL);
+    uniapi_on_second_instance(app, on_second_launch, NULL);
+    uniapi_on_open_files(app, on_files, NULL);
+    uniapi_on_notification_clicked(app, on_notification, NULL);
     stream = uniapi_stream_create(app, "c-stream", 256, 2);
     sink = uniapi_sink_create(app, "c-sink", 256, 2);
     uniapi_sink_on_data(sink, on_sink_data, NULL);

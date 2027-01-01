@@ -34,7 +34,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND (CMAKE_SYSTEM_NAME STREQUAL 
     endforeach()
 endif()
 
-option(UNIAPI_BUILD_EXAMPLES "Build the examples in examples/ (hello, hello_c, uniapi_stream, uniapi_pagestream, uniapi_logo, uniapi_notify, uniapi_tray)" ON)
+option(UNIAPI_BUILD_EXAMPLES "Build the examples in examples/ (hello, hello_c, uniapi_stream, uniapi_pagestream, uniapi_logo, uniapi_notify, uniapi_tray, uniapi_underlay)" ON)
 option(UNIAPI_BUILD_TESTS "Build the tests in tests/ (self-test, C API test) and register them with CTest" ON)
 option(UNIAPI_BUILD_TOOLS "Build uniapi-release, which makes the updater's releases" ON)
 

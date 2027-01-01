@@ -552,7 +552,6 @@ template <typename A, typename B>
 struct is_reply_handler<std::tuple<A, B>>
     : std::bool_constant<std::is_same_v<A, json> && std::is_same_v<B, Reply>> {};
 
-// keepAlive owns fn; a coroutine (Task) holds on to it until it finishes.
 // For AppOptions::strictCalls (app.cpp): whether a value holds binary data from the page (not
 // converted back: that would make a download), and the check that every key the page sent came
 // back when the decoded argument was converted to JSON again (else std::invalid_argument).
@@ -576,6 +575,8 @@ T decodeArgument(const json& args, size_t index, bool strict) {
     }
 }
 
+// Calls fn with the page's arguments and answers. keepAlive owns fn; a coroutine (Task) holds on
+// to it until it finishes.
 template <typename Args, typename R, typename F, size_t... I>
 void invokeWithJson(F& fn, const std::shared_ptr<const void>& keepAlive, const json& args, const Reply& reply,
                     std::index_sequence<I...>) {
@@ -771,7 +772,7 @@ public:
     Size size() const;                      // the page area now
     std::optional<Point> position() const;  // empty where the platform doesn't say
     // The desktop's screens, the one this window is on marked current (none before the window
-    // exists). Every platform, Wayland and GTK 4 too; on Linux none before run().
+    // exists). Every platform, Wayland and GTK 4 too.
     std::vector<Screen> screens() const;
     // Moves the frame's top-left corner there; before the window opens, where it opens.
     void setPosition(int x, int y);
@@ -874,8 +875,8 @@ public:
     // --- Further windows ---
     // Opens a window with its own page (navigate() it), connected to C++ as the main window's:
     // expose, on, call, emit, streams and its own onConnect. Before run(), it opens with the
-    // main window. Throws std::runtime_error where the platform can't open more windows yet.
-    // The App owns it: it lives until it has closed (see Window::onClosed), or the App ends.
+    // main window. The App owns it: it lives until it has closed (see Window::onClosed), or the
+    // App ends.
     Window& openWindow(WindowOptions options = {});
     // The further windows open now (not the main window).
     std::vector<Window*> windows() const;
@@ -943,10 +944,10 @@ public:
     std::function<void(const std::vector<std::string>& paths)> onOpenFiles;
     // The clipboard's text: `done` gets it, or nothing when the clipboard holds no text. On the
     // UI thread, always after clipboardText() has returned (GTK 4 reads the clipboard
-    // asynchronously). Not before run() on Linux (no display yet: nothing).
+    // asynchronously).
     void clipboardText(std::function<void(std::optional<std::string> text)> done);
     // Puts text on the system clipboard in place of what was there, for other apps to paste.
-    // False if the system refused it (on Windows and Linux, also before run()). On Wayland the
+    // False if the system refused it (on Windows, also before run()). On Wayland the
     // compositor may ignore an app the person hasn't just used (a click or key in it).
     bool setClipboardText(std::string_view text);
     // Shows a system notification and returns its id. Safe from any thread. `done` (may be empty)
