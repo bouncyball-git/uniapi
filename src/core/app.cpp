@@ -149,6 +149,9 @@ constexpr std::string_view kDownloadPrefix = "/uniapi/download/";
 constexpr char kRegionKey[] = "$uniapi.region";  // a value in the transfer pool: {key: {id, offset, size}}
 constexpr std::string_view kTransferPrefix = "/uniapi/transfer/";
 constexpr int kMaxSlots = 64;
+// How deep a page's message may nest its arrays and objects: reading JSON takes stack for every
+// level (Windows gives the UI thread 1 MB), so a deeper one could end the program.
+constexpr int kMaxNesting = 512;
 // The transfer pool: region sizes are rounded up to these steps (the small one below the large
 // one), and a free region is closed after AppOptions::sharedTransferIdle unused (checked a fifth
 // of that apart, at most kTransferCheck).
@@ -287,6 +290,36 @@ void RunGuarded(const char* what, F&& fn) {
     }
 }
 
+// Whether JSON text nests arrays and objects deeper than kMaxNesting. Only counts: text that isn't
+// valid JSON is the parser's to find.
+bool NestedTooDeep(const std::string& text) {
+    int depth = 0;
+    bool quoted = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quoted) {
+            if (c == '\\') {
+                ++i;  // the escaped character, a quote perhaps
+            } else if (c == '"') {
+                quoted = false;
+            }
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > kMaxNesting) return true;
+        } else if (c == ']' || c == '}') {
+            --depth;
+        }
+    }
+    return false;
+}
+
+// An unguessable number for the tokens below (a generator seeded from the device would be only as
+// unguessable as its seed).
+uint64_t RandomToken(std::random_device& device) {
+    return uint64_t(device()) << 32 | uint32_t(device());
+}
+
 // Binary data from the page by token, for Bytes' from_json, which has nothing but the JSON to
 // go on. Tokens are random, so page data can't name one; any thread may read. Values leave it
 // outside the lock: the last Bytes on a region tells its window (which may send a message).
@@ -296,7 +329,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         uint64_t token;
         do {
-            token = random_();
+            token = RandomToken(random_);
         } while (token == 0 || entries_.count(token));
         entries_.emplace(token, std::move(data));
         return token;
@@ -323,7 +356,7 @@ public:
 
 private:
     std::mutex mutex_;
-    std::mt19937_64 random_{std::random_device{}()};
+    std::random_device random_;
     std::unordered_map<uint64_t, Bytes> entries_;
 };
 
@@ -356,8 +389,8 @@ public:
         std::string token;
         do {
             char text[33];
-            std::snprintf(text, sizeof(text), "%016llx%016llx", static_cast<unsigned long long>(random_()),
-                          static_cast<unsigned long long>(random_()));
+            std::snprintf(text, sizeof(text), "%016llx%016llx", static_cast<unsigned long long>(RandomToken(random_)),
+                          static_cast<unsigned long long>(RandomToken(random_)));
             token = text;
         } while (entries_.count(token));
         entries_.emplace(token, Entry{std::move(data), now, kept});
@@ -395,7 +428,7 @@ private:
         bool kept = false;
     };
     std::mutex mutex_;
-    std::mt19937_64 random_{std::random_device{}()};
+    std::random_device random_;
     std::unordered_map<std::string, Entry> entries_;
 };
 
@@ -794,6 +827,12 @@ std::optional<uint64_t> Unsigned(const json& object, const char* key) {
     auto it = object.find(key);
     if (it == object.end() || !it->is_number_unsigned()) return std::nullopt;
     return it->get<uint64_t>();
+}
+
+// A slot's number in a message; -1 for anything that can't be one.
+int SlotNumber(const json& message) {
+    const auto number = Unsigned(message, "slot");
+    return number && *number < uint64_t(kMaxSlots) ? int(*number) : -1;
 }
 
 }  // namespace
@@ -1520,17 +1559,17 @@ void Sink::Impl::Allocate(detail::Backend& backend, bool useShared) {
 // back to the page.
 void Sink::Impl::Put(const json& message) {
     Window::Impl& w = *window;
-    const int index = message.value("slot", -1);
+    const int index = SlotNumber(message);
     if (index < 0 || index >= int(slots.size())) return;
     SlotData& slot = slots[size_t(index)];
     if (slot.state != State::Page) return;  // C++ has it already: not the page's to put
-    const uint64_t size = message.value("size", uint64_t(0));
+    const uint64_t size = Unsigned(message, "size").value_or(0);
     const uint8_t* data = nullptr;  // (null for an empty upload: fine with size 0)
     bool accepted = false;
     if (message.value("uploads", false)) {
         // No shared memory: its bytes came as an upload, {"$uniapi.upload": n} in data.
         const json placeholder = message.value("data", json());
-        const uint64_t number = placeholder.is_object() ? placeholder.value(kUploadKey, uint64_t(0)) : 0;
+        const uint64_t number = Unsigned(placeholder, kUploadKey).value_or(0);
         auto upload = w.uploads.find(number);
         if (upload != w.uploads.end()) {
             slot.upload = std::move(upload->second);
@@ -2715,6 +2754,14 @@ void Window::Impl::Dispatch(const std::string& text) {
         return;
     }
     if (pageState == PageState::None) return;  // only a hello starts a conversation
+    if (NestedTooDeep(text)) {
+        // Whoever waits for an answer gets one; the message itself isn't read any further.
+        const std::string why = "nested deeper than " + std::to_string(kMaxNesting) + " levels";
+        const uint64_t id = Unsigned(message, "id").value_or(0);
+        if (type == "call") return SendResult(id, generation, false, nullptr, "the arguments are " + why);
+        if (type != "result") throw std::runtime_error("a message (" + type + ") is " + why);
+        message = {{"t", type}, {"id", id}, {"ok", false}, {"error", "the result is " + why}};
+    }
 
     if (type == "ready") {
         if (pageState == PageState::Connecting) {
@@ -2742,7 +2789,7 @@ void Window::Impl::Dispatch(const std::string& text) {
         // Nobody may wait for it (call() without `done`): its binary data is taken all the same,
         // which gives the memory it came in back to the page.
         std::function<void(const Result&)> done;
-        if (auto it = pendingCalls.find(message.value("id", uint64_t(0))); it != pendingCalls.end()) {
+        if (auto it = pendingCalls.find(Unsigned(message, "id").value_or(0)); it != pendingCalls.end()) {
             done = std::move(it->second);
             pendingCalls.erase(it);
         }
@@ -2767,9 +2814,8 @@ void Window::Impl::Dispatch(const std::string& text) {
         if (handler) handler(data);
     } else if (type == "put") {
         Sink::Impl* sink = PageSink(message.value("sink", ""));
-        if (!sink || message.value("id", uint64_t(0)) != sink->id) {  // replaced since: dropped
-            uploads.erase(message.value("data", json()).is_object()
-                              ? message["data"].value(kUploadKey, uint64_t(0)) : 0);
+        if (!sink || Unsigned(message, "id") != sink->id) {  // replaced since: dropped
+            if (message.contains("data")) uploads.erase(Unsigned(message["data"], kUploadKey).value_or(0));
             return;
         }
         sink->Put(message);
@@ -2782,18 +2828,18 @@ void Window::Impl::Dispatch(const std::string& text) {
         // A sink created or replaced after connecting whose regions never arrived; the page
         // uploads its slots from now on.
         Sink::Impl* sink = PageSink(message.value("sink", ""));
-        if (sink && message.value("id", uint64_t(0)) == sink->id) sink->pageUploads = true;
+        if (sink && Unsigned(message, "id") == sink->id) sink->pageUploads = true;
     } else if (type == "unshared") {
         // A stream created or replaced after connecting whose regions never arrived; the page
         // fetches its slots from now on.
         Stream::Impl* stream = FindStream(message.value("stream", ""));
-        if (stream && message.value("id", uint64_t(0)) == stream->id) {
+        if (stream && Unsigned(message, "id") == stream->id) {
             if (Stream::Impl::Target* t = stream->TargetOf(this)) t->pageFetches = true;
         }
     } else if (type == "release") {
         Stream::Impl* stream = FindStream(message.value("stream", ""));
-        if (!stream || message.value("id", uint64_t(0)) != stream->id) return;  // replaced since
-        stream->Release(this, message.value("slot", -1));
+        if (!stream || Unsigned(message, "id") != stream->id) return;  // replaced since
+        stream->Release(this, SlotNumber(message));
     } else if (type == "done") {
         OnDone(message);
     } else if (type == "lease") {
@@ -2804,7 +2850,7 @@ void Window::Impl::Dispatch(const std::string& text) {
 void Window::Impl::HandleCall(const json& message) {
     auto state = std::make_shared<Reply::State>();
     state->window = weak_from_this();
-    state->id = message.value("id", uint64_t(0));
+    state->id = Unsigned(message, "id").value_or(0);
     state->generation = generation;
     Reply reply(state);
     const std::string name = message.value("fn", "");

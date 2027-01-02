@@ -475,20 +475,17 @@ bool HandOver(const std::string& path, const std::string& message) {
 
 class InstanceListener {
 public:
-    InstanceListener(std::string path, int fd, LaunchHandler received)
-        : path_(std::move(path)), fd_(fd), received_(std::move(received)) {
+    // `fd` listens at `path`; a byte into the pipe `wake` stops the thread.
+    InstanceListener(std::string path, int fd, const int (&wake)[2], LaunchHandler received)
+        : path_(std::move(path)), fd_(fd), wake_{wake[0], wake[1]}, received_(std::move(received)) {
         if (lstat(path_.c_str(), &socket_) != 0) socket_ = {};
-        if (pipe(wake_) == 0) {
-            fcntl(wake_[0], F_SETFD, FD_CLOEXEC);
-            fcntl(wake_[1], F_SETFD, FD_CLOEXEC);
-        }
+        fcntl(wake_[0], F_SETFD, FD_CLOEXEC);
+        fcntl(wake_[1], F_SETFD, FD_CLOEXEC);
         thread_ = std::thread([this] { Serve(); });
     }
     ~InstanceListener() {
-        if (wake_[1] >= 0) {
-            const char stop = 1;
-            (void)!write(wake_[1], &stop, 1);
-        }
+        const char stop = 1;
+        (void)!write(wake_[1], &stop, 1);
         if (thread_.joinable()) thread_.join();
         close(fd_);  // before the lock: a launch waiting for an answer goes on at once
         {
@@ -496,15 +493,15 @@ public:
             struct stat now = {};  // ours still, not that of an instance started since
             if (lstat(path_.c_str(), &now) == 0 && now.st_ino == socket_.st_ino && now.st_dev == socket_.st_dev) unlink(path_.c_str());
         }
-        if (wake_[0] >= 0) close(wake_[0]);
-        if (wake_[1] >= 0) close(wake_[1]);
+        close(wake_[0]);
+        close(wake_[1]);
     }
 
 private:
     void Serve() {
         for (;;) {
             pollfd watched[2] = {{fd_, POLLIN, 0}, {wake_[0], POLLIN, 0}};
-            if (poll(watched, wake_[0] >= 0 ? 2 : 1, -1) < 0) {
+            if (poll(watched, 2, -1) < 0) {
                 if (errno == EINTR) continue;
                 return;
             }
@@ -529,7 +526,7 @@ private:
     std::string path_;
     struct stat socket_ = {};  // the socket's file
     int fd_;
-    int wake_[2] = {-1, -1};
+    int wake_[2];
     LaunchHandler received_;
     std::thread thread_;
 };
@@ -554,7 +551,8 @@ InstanceHandle StartSingleInstance(const std::string& id, LaunchHandler received
     const mode_t mask = umask(0077);  // the socket itself private too
     const bool bound = fd >= 0 && bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0;
     umask(mask);
-    if (!bound || listen(fd, 8) != 0) {
+    int wake[2];
+    if (!bound || listen(fd, 8) != 0 || pipe(wake) != 0) {
         const int error = errno;
         if (fd >= 0) close(fd);
         if (HandOver(path, message)) {  // another started listening just now
@@ -564,7 +562,7 @@ InstanceHandle StartSingleInstance(const std::string& id, LaunchHandler received
         std::fprintf(stderr, "uniapi: single instance off: %s: %s\n", path.c_str(), std::strerror(error));
         return nullptr;
     }
-    return InstanceHandle(new InstanceListener(path, fd, std::move(received)));
+    return InstanceHandle(new InstanceListener(path, fd, wake, std::move(received)));
 }
 
 #endif

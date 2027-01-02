@@ -165,6 +165,13 @@ const offRan = [];
 const offA = () => offRan.push('a');
 const offB = () => offRan.push('b');
 app.on('off-test', offA).on('off-test', offB);
+// An array in an array in an array...
+function nestedValue(levels) {
+    let value = 1;
+    for (let i = 0; i < levels; ++i) value = [value];
+    return value;
+}
+
 // app.unexpose, C++'s unexpose and app.unstream. jsGone is taken back by jsUnexpose; jsTryNative calls
 // a C++ function and says how that went; the 'gone' stream's handler counts its frames until
 // jsUnstream stops it.
@@ -172,6 +179,7 @@ let goneFrames = 0;
 app.stream('gone', () => { goneFrames++; });
 app.expose({
     jsGone: () => 'here',
+    jsDeep: () => nestedValue(600),
     jsUnexpose: () => { app.unexpose('jsGone', 'jsNeverExposed'); },
     jsTryNative: async (name) => {
         try {
@@ -357,7 +365,12 @@ async function runTests() {
     await expectError('a C++ exception rejects with its message', n.fail('boom'), 'boom');
     await expectError('a non-standard exception rejects', n.failOddly(), 'unknown C++ exception');
     await expectError('an unknown C++ function rejects', n.nope(), 'there is no C++ function named "nope"');
+    await expectValue('a value nested 500 levels deep survives the round trip', n.echo(nestedValue(500)), nestedValue(500));
+    await expectError('a value nested 600 levels deep rejects', n.echo(nestedValue(600)), 'nested deeper than 512 levels');
     await expectError('a wrong argument type rejects', n.add('x', 1), 'type must be number');
+    for (const number of [1e300, -1e300, 2 ** 31]) {
+        await expectError(`a number out of an integer parameter's range rejects: ${number}`, n.add(number, 1), "out of the parameter's range");
+    }
     await expectError('too few arguments reject', n.add(1), 'expected 2 argument(s)');
     await expectValue('extra arguments are ignored', n.add(1, 2, 3), 3);
     await expectValue('Reply resolves from a worker thread', n.doubleLater(21), 42);

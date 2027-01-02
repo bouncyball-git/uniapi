@@ -40,9 +40,11 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -558,9 +560,30 @@ struct is_reply_handler<std::tuple<A, B>>
 bool containsBytes(const json& value);
 void checkKnownFields(const json& given, const json& decoded, size_t index);
 
+// Whether a number, its fraction cut off, is one of the integer type T's. (Converted without
+// looking, 3e9 would come as a negative int, and 1e300 as anything.)
+template <typename T>
+bool fitsInteger(const json& number) {
+    using Limits = std::numeric_limits<T>;
+    if (number.is_number_float()) {
+        const double whole = std::trunc(number.template get<double>());
+        return whole >= static_cast<double>((Limits::min)()) && whole < std::ldexp(1.0, Limits::digits);
+    }
+    if (number.is_number_unsigned() || number.template get<int64_t>() >= 0) {
+        return number.template get<uint64_t>() <= static_cast<uint64_t>((Limits::max)());
+    }
+    return std::is_signed_v<T> && number.template get<int64_t>() >= static_cast<int64_t>((Limits::min)());
+}
+
 // One argument as the parameter's type; its errors say which argument.
 template <typename T>
 T decodeArgument(const json& args, size_t index, bool strict) {
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        if (args[index].is_number() && !fitsInteger<T>(args[index])) {
+            throw std::invalid_argument("argument " + std::to_string(index + 1) + ": the number " + args[index].dump() +
+                                        " is out of the parameter's range");
+        }
+    }
     try {
         T value = args[index].template get<T>();
         if constexpr (!std::is_same_v<T, json> && !std::is_same_v<T, Bytes> &&

@@ -38,20 +38,27 @@ std::string PlacementText(const SavedPlacement& p) {
 
 namespace {
 
+// A number of `value`'s, 0 if it isn't there. Throws if it is no number, or none of a screen's.
+int Pixels(const json& value, const char* key) {
+    const double number = value.value(key, 0.0);
+    if (!(number > -1e6 && number < 1e6)) throw std::out_of_range(key);
+    return int(number);
+}
+
 std::optional<SavedPlacement> FromJson(const json& value) {
     if (!value.is_object()) return std::nullopt;
     try {
         SavedPlacement p;
-        p.x = value.value("x", 0);
-        p.y = value.value("y", 0);
-        p.width = value.value("width", 0);
-        p.height = value.value("height", 0);
+        p.x = Pixels(value, "x");
+        p.y = Pixels(value, "y");
+        p.width = Pixels(value, "width");
+        p.height = Pixels(value, "height");
         p.hasPosition = value.value("hasPosition", false);
         p.maximized = value.value("maximized", false);
         if (p.width <= 0 || p.height <= 0) return std::nullopt;
         return p;
     } catch (...) {
-        return std::nullopt;  // a field of the wrong type
+        return std::nullopt;  // a field of the wrong type, or out of range
     }
 }
 

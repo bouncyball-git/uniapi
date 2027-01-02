@@ -360,6 +360,9 @@ uniapi::Task<> SelfTest::TakeBackChecks(Done done) {
     r = co_await app_.callAsync("jsGone");
     Check("app.unexpose takes a JS function back",
           gone && !r.ok && r.error == "there is no JavaScript function named \"jsGone\"", Describe(r));
+    r = co_await app_.callAsync("jsDeep");
+    Check("a JS function's result nested 600 levels deep is an error",
+          !r.ok && r.error == "the result is nested deeper than 512 levels", r.error);
     app_.expose("cppGone", [] {});
     r = co_await app_.callAsync("jsTryNative", {"cppGone"});
     const bool exposed = r.ok && r.value == json("ok");
