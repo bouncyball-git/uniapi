@@ -23,7 +23,10 @@
     'use strict';
     const PING_EVERY = 5000;  // ms, while the page is in sight
     const SILENT = 7000;      // no answer for this long: gone
-    const LOOK_EVERY = 2000;  // for the app's return
+    const WOKEN = 2500;       // the same just after the page came back in sight
+    const LOOK_FIRST = 300;   // for the app's return: a connection that slept is gone, the app mostly isn't
+    const LOOK_EVERY = 1500;
+    const LOOK_LONGEST = 3000;
 
     window.__uniapiRemote = () => {
         const messageListeners = [];
@@ -33,6 +36,7 @@
         let over = false;
         let leaving = false;    // the page is being left: not worth a word
         let askedAt = 0;        // when the p went that has no answer yet
+        let patience = SILENT;
 
         const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/uniapi/remote?page=` +
                                      encodeURIComponent(location.pathname + location.search));
@@ -70,13 +74,28 @@
             (document.body || document.documentElement).append(box);
         }
 
+        // Some time, or until the page comes into sight.
+        const pause = (time) => new Promise((resolve) => {
+            const done = () => {
+                clearTimeout(ending);
+                document.removeEventListener('visibilitychange', done);
+                resolve();
+            };
+            const ending = setTimeout(done, time);
+            document.addEventListener('visibilitychange', done);
+        });
+
         async function lookForApp() {
-            for (;;) {
-                await new Promise((resolve) => setTimeout(resolve, LOOK_EVERY));
+            // (Never connected, behind a proxy without WebSockets perhaps: the next page won't be either.)
+            for (let time = token === null ? LOOK_EVERY : LOOK_FIRST; ; time = LOOK_EVERY) {
+                await pause(time);
                 if (document.hidden) continue;
+                const stop = new AbortController();
+                const ending = setTimeout(() => stop.abort(), LOOK_LONGEST);
                 try {
-                    if ((await fetch('/uniapi/remote/here', { cache: 'no-store' })).ok) break;
+                    if ((await fetch('/uniapi/remote/here', { cache: 'no-store', signal: stop.signal })).ok) break;
                 } catch { /* not yet */ }
+                clearTimeout(ending);
             }
             location.reload();
         }
@@ -84,7 +103,7 @@
         function look() {
             if (over || token === null) return;
             const now = performance.now();
-            if (askedAt && now - askedAt > SILENT) {
+            if (askedAt && now - askedAt > patience) {
                 lose('connection');
             } else if (!askedAt && !document.hidden) {
                 askedAt = now;
@@ -95,8 +114,9 @@
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) return;
             askedAt = 0;
+            patience = WOKEN;
             look();  // back in sight, on a phone perhaps after hours: ask at once
-            setTimeout(look, SILENT + 100);
+            setTimeout(look, WOKEN + 50);
         });
         addEventListener('pagehide', () => { leaving = true; });
         addEventListener('pageshow', (event) => {
@@ -106,6 +126,7 @@
 
         socket.onmessage = ({ data }) => {
             askedAt = 0;
+            patience = SILENT;
             if (typeof data !== 'string') return;
             switch (data[0]) {
             case '{':

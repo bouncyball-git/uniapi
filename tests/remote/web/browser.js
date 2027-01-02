@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A page in a real browser: uniapi.js over the WebSocket. What it finds goes to the test as the
-// event "report"; loaded again after the connection was lost (sessionStorage), as "back".
+// event "report"; loaded again after the connection was lost (sessionStorage), as "back". The first
+// time that is as the app went, then as a phone finds its connection that slept: dead, and nobody
+// says so.
 (() => {
     const checks = [];
     const check = (name, ok, detail = '') => {
@@ -11,6 +13,17 @@
         document.querySelector('#log').append(`${ok ? 'pass' : 'FAIL'}  ${name} ${ok ? '' : detail}\n`);
     };
     const refused = (promise) => promise.then(() => 'not refused', (err) => String(err.message || err));
+
+    let dead = false;
+    window.WebSocket = class extends WebSocket {
+        send(data) { if (!dead) super.send(data); }
+        set onmessage(listener) { super.onmessage = (e) => { if (!dead) listener(e); }; }
+    };
+    function wake() {
+        sessionStorage.setItem('woken', Date.now());
+        dead = true;
+        document.dispatchEvent(new Event('visibilitychange'));
+    }
 
     const app = uniapi.connect({ page: 'browser' });
     const frames = [];
@@ -22,7 +35,8 @@
 
     let hanging;
     window.addEventListener('uniapi-lost', (e) => {
-        sessionStorage.setItem('lost', JSON.stringify({ reason: e.detail.reason }));
+        const woken = +sessionStorage.getItem('woken');
+        sessionStorage.setItem('lost', JSON.stringify({ reason: e.detail.reason, ...(woken && { noticed: Date.now() - woken }) }));
         const lost = (key, value) => sessionStorage.setItem('lost', JSON.stringify({ ...JSON.parse(sessionStorage.getItem('lost')), [key]: value }));
         refused(hanging).then((text) => lost('hanging', text));
         refused(app.native.add(1, 2)).then((text) => lost('later', text));
@@ -33,7 +47,9 @@
         await app.ready;
         const before = sessionStorage.getItem('lost');
         if (before) {
-            app.emit('back', JSON.parse(before));
+            const woken = +sessionStorage.getItem('woken');
+            app.emit('back', { ...JSON.parse(before), ...(woken && { took: Date.now() - woken }) });
+            if (!woken) setTimeout(wake, 300);  // (what was emitted has gone by then)
             return;
         }
         check('app.remote', app.remote === true);

@@ -518,6 +518,8 @@ void CheckPhones(Tested& t) {
         phone->cookie = set.substr(0, set.find(';'));
     }
     if (!Check("phones: two come in by the link", one.Open() && two.Open())) return;
+    // (An answer: the App has heard that the page is ready. An event before that would be dropped.)
+    Check("phones: both read the volume", one.Call("volume", json::array()).value("value", 0.0) == 0.5 && two.Call("volume", json::array()).value("value", 0.0) == 0.5);
     Check("phones: browsers() has their address", t.Ui([&] {
         const auto browsers = remote->browsers();
         return browsers.size() == 2 && browsers[0].address == address && browsers[1].address == address;
@@ -762,6 +764,18 @@ void CheckBrowser(Tested& t, Remote& remote, const std::string& program, const f
             Check("a call waiting then is rejected", Has(lost.value("hanging", ""), "lost"), lost.dump());
             Check("one made after it too", Has(lost.value("later", ""), "lost"), lost.dump());
             Check("the page says it", Has(lost.value("cover", ""), "No connection"), lost.dump());
+        }
+        // Then it finds its connection dead, as a phone that was locked: back within seconds.
+        const bool again = WaitFor([&] {
+            std::lock_guard<std::mutex> lock(t.mutex);
+            return t.returns.size() > 1;
+        }, patience);
+        if (Check("a page that slept is back by itself", again)) {
+            std::lock_guard<std::mutex> lock(t.mutex);
+            const json& slept = t.returns[1];
+            Check("it noticed within 4 s", slept.value("noticed", 99999.0) < 4000, slept.dump());
+            Check("and was back within 6 s", slept.value("took", 99999.0) < 6000, slept.dump());
+            std::printf("        (noticed after %.0f ms, back after %.0f ms)\n", slept.value("noticed", 0.0), slept.value("took", 0.0));
         }
     }
 #ifndef _WIN32
