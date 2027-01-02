@@ -191,8 +191,8 @@ private:
     std::shared_ptr<const void> keepAlive_;
 };
 
-// Reads a request body (POST data) to the end.
-void ReadAll(IStream* stream, std::vector<uint8_t>& out) {
+// Reads a request body (POST data) to the end; false if that fails partway.
+bool ReadAll(IStream* stream, std::vector<uint8_t>& out) {
     constexpr ULONG kChunk = 1 << 20;
     for (;;) {
         const size_t used = out.size();
@@ -200,7 +200,8 @@ void ReadAll(IStream* stream, std::vector<uint8_t>& out) {
         ULONG read = 0;
         const HRESULT hr = stream->Read(out.data() + used, kChunk, &read);
         out.resize(used + read);
-        if (FAILED(hr) || read == 0) break;
+        if (FAILED(hr)) return false;
+        if (read == 0) return true;
     }
 }
 
@@ -1158,7 +1159,8 @@ public:
         if (IsClipboardFormatAvailable(CF_UNICODETEXT) && OpenClipboardForAWhile(MainHandle())) {
             if (HANDLE handle = GetClipboardData(CF_UNICODETEXT)) {
                 if (const auto* units = static_cast<const wchar_t*>(GlobalLock(handle))) {
-                    text = Utf8(units);
+                    // Up to the terminating zero, or the end where another program left it out.
+                    text = Utf8({units, wcsnlen(units, GlobalSize(handle) / sizeof(wchar_t))});
                     GlobalUnlock(handle);
                 }
             }
@@ -1886,11 +1888,15 @@ HRESULT WebWindow::OnControllerCreated(HRESULT result, ICoreWebView2Controller* 
                     LPWSTR method = nullptr;
                     if (SUCCEEDED(request->get_Method(&method)) && method) info.method = Utf8(method);
                     CoTaskMemFree(method);
+                    bool whole = true;
                     if (info.method == "POST") {
                         ComPtr<IStream> content;
-                        if (SUCCEEDED(request->get_Content(&content)) && content) ReadAll(content.Get(), info.body);
+                        if (SUCCEEDED(request->get_Content(&content)) && content) {
+                            whole = ReadAll(content.Get(), info.body);
+                        }
                     }
-                    events_.onRequest(info, response);
+                    // Never a shortened body: 404, and the page's upload fails.
+                    if (whole) events_.onRequest(info, response);
                 }
                 ComPtr<ICoreWebView2WebResourceResponse> reply;
                 if (response.status == 200) {

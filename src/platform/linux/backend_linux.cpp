@@ -369,20 +369,22 @@ void DeliverScriptMessage(WebKitWebView* view, const std::string& origin, const 
 }
 
 // The POST body. WebKit hands the request over with its body complete, so reading it here
-// doesn't wait on the page.
-void ReadBody(WebKitURISchemeRequest* request, std::vector<uint8_t>& body) {
+// doesn't wait on the page. False if it couldn't be read to the end.
+bool ReadBody(WebKitURISchemeRequest* request, std::vector<uint8_t>& body) {
     GInputStream* stream = webkit_uri_scheme_request_get_http_body(request);
-    if (!stream) return;
+    if (!stream) return true;
+    bool ok = true;
     constexpr size_t kChunk = 1 << 20;
     for (;;) {
         const size_t used = body.size();
         body.resize(used + kChunk);
         gsize read = 0;
-        const bool ok = g_input_stream_read_all(stream, body.data() + used, kChunk, &read, nullptr, nullptr);
+        ok = g_input_stream_read_all(stream, body.data() + used, kChunk, &read, nullptr, nullptr);
         body.resize(used + read);
         if (!ok || read < kChunk) break;
     }
     g_object_unref(stream);
+    return ok;
 }
 
 // Answers a request for uniapi://<host>/...: the core's response, or 404.
@@ -394,8 +396,8 @@ void AnswerSchemeRequest(WebKitURISchemeRequest* request, const std::string& ori
         Request info;
         info.path = uri.substr(origin.size());
         if (const char* method = webkit_uri_scheme_request_get_http_method(request)) info.method = method;
-        if (info.method == "POST") ReadBody(request, info.body);
-        events.onRequest(info, response);
+        // Never a shortened body: 404, and the page's upload fails.
+        if (info.method != "POST" || ReadBody(request, info.body)) events.onRequest(info, response);
     }
 
     GBytes* bytes;

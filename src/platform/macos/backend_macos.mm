@@ -36,6 +36,7 @@
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -378,12 +379,13 @@ void SetDirectory(NSSavePanel* panel, const std::string& directory) {
     panel.directoryURL = [NSURL fileURLWithPath:Ns(directory) isDirectory:YES];
 }
 
-// The bytes of a POST: HTTPBody, else HTTPBodyStream (not seen in practice; see the top).
-void ReadBody(NSURLRequest* request, std::vector<uint8_t>& body) {
+// The bytes of a POST: HTTPBody, else HTTPBodyStream (not seen in practice; see the top). False if
+// they couldn't be read to the end.
+bool ReadBody(NSURLRequest* request, std::vector<uint8_t>& body) {
     if (NSData* data = request.HTTPBody) {
         const auto* bytes = static_cast<const uint8_t*>(data.bytes);
         body.assign(bytes, bytes + data.length);
-        return;
+        return true;
     }
     if (NSInputStream* stream = request.HTTPBodyStream) {
         [stream open];
@@ -391,10 +393,11 @@ void ReadBody(NSURLRequest* request, std::vector<uint8_t>& body) {
         NSInteger read;
         while ((read = [stream read:chunk maxLength:sizeof chunk]) > 0) body.insert(body.end(), chunk, chunk + read);
         [stream close];
-        return;
+        return read == 0;
     }
     Debug("a POST to %s arrived without its body (a Blob body? WKWebView drops those)",
           request.URL.absoluteString.UTF8String);
+    return true;
 }
 
 // The JavaScript of the bridge (as on Linux, see AddBridge in backend_linux.cpp): the top frame
@@ -491,7 +494,13 @@ public:
 
     // BackendWindow
     void Navigate(const std::string& path) override {
-        if (view_) [view_ loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:Ns(origin_ + path)]]];
+        if (!view_) return;
+        NSURL* url = [NSURL URLWithString:Ns(origin_ + path)];
+        if (!url) {
+            Debug("can't navigate to %s: not a valid URL path", path.c_str());
+            return;
+        }
+        [view_ loadRequest:[NSURLRequest requestWithURL:url]];
     }
     void PostToPage(const std::string& text) override {
         if (!view_) return;
@@ -1366,6 +1375,7 @@ MacWindow::~MacWindow() {
     if (view_) ((UniapiWebView*)view_).host = nullptr;
     if (viewDelegate_) viewDelegate_.host = nullptr;
     if (windowDelegate_) windowDelegate_.host = nullptr;
+    if (underlayView_) underlayView_.host = nullptr;  // -close may still lay it out
     if (setup_.modal) ReleaseHold();
     if (window_) {
         // Closed without events (the App ending while it is open).
@@ -1584,8 +1594,8 @@ void MacWindow::OnSchemeTask(id<WKURLSchemeTask> task) {
         Request info;
         info.path = url.substr(origin_.size());
         if (NSString* method = request.HTTPMethod) info.method = Utf8(method);
-        if (info.method == "POST") ReadBody(request, info.body);
-        events_.onRequest(info, response);
+        // Never a shortened body: 404, and the page's upload fails.
+        if (info.method != "POST" || ReadBody(request, info.body)) events_.onRequest(info, response);
     }
 
     NSData* body;
@@ -2068,7 +2078,10 @@ void RunOpen(std::vector<std::string> arguments) {
         throw std::runtime_error(std::string("open didn't start: ") + std::strerror(error));
     }
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    pid_t ended;
+    do ended = waitpid(pid, &status, 0);
+    while (ended < 0 && errno == EINTR);  // a signal of the app's
+    if (ended < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         throw std::runtime_error("open failed (exit status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")");
     }
 }

@@ -39,19 +39,26 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
+#include <list>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -575,21 +582,86 @@ bool fitsInteger(const json& number) {
     return std::is_signed_v<T> && number.template get<int64_t>() >= static_cast<int64_t>((Limits::min)());
 }
 
+// Lists and maps of plain JSON: every element, by its type, as badInteger looks at them.
+template <typename T>
+struct plain_list : std::false_type {};
+template <typename E, size_t N>
+struct plain_list<std::array<E, N>> : std::true_type {};
+template <typename E>
+struct plain_list<std::vector<E>> : std::true_type {};
+template <typename E>
+struct plain_list<std::deque<E>> : std::true_type {};
+template <typename E>
+struct plain_list<std::list<E>> : std::true_type {};
+template <typename E>
+struct plain_list<std::set<E>> : std::true_type {};
+template <typename E>
+struct plain_list<std::unordered_set<E>> : std::true_type {};
+template <typename T>
+struct plain_map : std::false_type {};
+template <typename E>
+struct plain_map<std::map<std::string, E>> : std::true_type {};
+template <typename E>
+struct plain_map<std::unordered_map<std::string, E>> : std::true_type {};
+
+// The first number in `given` out of the range of the integer type T has for it, or null; `where`
+// is then its place, e.g. [2] or .gain[0].
+template <typename T>
+const json* badInteger(const json& given, std::string& where) {
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        return given.is_number() && !fitsInteger<T>(given) ? &given : nullptr;
+    } else if constexpr (plain_list<T>::value) {
+        for (size_t i = 0; given.is_array() && i < given.size(); ++i) {
+            if (const json* bad = badInteger<typename T::value_type>(given[i], where)) {
+                where = "[" + std::to_string(i) + "]" + where;
+                return bad;
+            }
+        }
+    } else if constexpr (plain_map<T>::value) {
+        if (!given.is_object()) return nullptr;
+        for (auto it = given.begin(); it != given.end(); ++it) {
+            if (const json* bad = badInteger<typename T::mapped_type>(it.value(), where)) {
+                where = "." + it.key() + where;
+                return bad;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Whether T may hold integers badInteger can't see: a type of the app's own, a pair, a tuple.
+template <typename T>
+constexpr bool hidesIntegers() {
+    if constexpr (plain_list<T>::value) {
+        return hidesIntegers<typename T::value_type>();
+    } else if constexpr (plain_map<T>::value) {
+        return hidesIntegers<typename T::mapped_type>();
+    } else {
+        return !std::is_arithmetic_v<T> && !std::is_same_v<T, std::string> && !std::is_same_v<T, json> &&
+               !std::is_same_v<T, Bytes>;
+    }
+}
+
+// For those (app.cpp): whether `value` holds a number that some integer type hasn't, and the check
+// that none of `given`'s came back as another (`decoded`: the value converted to JSON again).
+bool mayNotFit(const json& value);
+void checkIntegers(const json& given, const json& decoded, size_t index);
+[[noreturn]] void outOfRange(const json& number, const std::string& where, size_t index);
+
 // One argument as the parameter's type; its errors say which argument.
 template <typename T>
 T decodeArgument(const json& args, size_t index, bool strict) {
-    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
-        if (args[index].is_number() && !fitsInteger<T>(args[index])) {
-            throw std::invalid_argument("argument " + std::to_string(index + 1) + ": the number " + args[index].dump() +
-                                        " is out of the parameter's range");
-        }
-    }
+    std::string where;
+    if (const json* bad = badInteger<T>(args[index], where)) outOfRange(*bad, where, index);
     try {
         T value = args[index].template get<T>();
         if constexpr (!std::is_same_v<T, json> && !std::is_same_v<T, Bytes> &&
                       nlohmann::detail::has_to_json<json, T>::value) {
-            if (strict && args[index].is_structured() && !containsBytes(args[index])) {
-                checkKnownFields(args[index], json(value), index);
+            const bool numbers = hidesIntegers<T>() && mayNotFit(args[index]);
+            if ((numbers || (strict && args[index].is_structured())) && !containsBytes(args[index])) {
+                const json decoded = value;
+                if (numbers) checkIntegers(args[index], decoded, index);
+                if (strict) checkKnownFields(args[index], decoded, index);
             }
         }
         return value;

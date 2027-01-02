@@ -6,16 +6,20 @@
 // two mistakes nlohmann's decoding lets through (an extra argument, an object field the type
 // hasn't), and with ones that fail either way (too few arguments, a wrong type). Strict, the two
 // mistakes reject the call, saying which; --loose (the default options) they are let through, as
-// before. Binary data, maps and plain JSON arguments are never refused. Exits with 0 when every
-// check passes.
+// before. Binary data, maps and plain JSON arguments are never refused. A number out of range of
+// the integer it is for rejects the call either way, wherever it is in the argument. Exits with 0
+// when every check passes.
 //
 //   uniapi_strict_test [--loose] [--exit]
 
 #include <uniapi/uniapi.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,6 +42,25 @@ struct Tagged {
     std::string label;
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Tagged, data, label)
+
+// Limits what comes to 0 to 100 itself.
+struct Percent {
+    int value = 0;
+};
+void to_json(uniapi::json& j, const Percent& p) { j = p.value; }
+void from_json(const uniapi::json& j, Percent& p) { p.value = int(std::clamp(j.get<double>(), 0.0, 100.0)); }
+
+struct Numbers {
+    std::vector<Percent> percents;
+    uint8_t level = 0;
+    uint32_t id = 0;
+    int64_t time = 0;
+    double exact = 0;
+    std::set<int> set;
+    std::map<int, int> map;
+    Percent percent;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Numbers, percents, level, id, time, exact, set, map, percent)
 
 int main() {
     bool strict = true;
@@ -67,6 +90,10 @@ int main() {
     app.expose("setMixer", [](const Mixer& m) { return int(m.channels.size()); });
     app.expose("count", [](std::map<std::string, int> m) { return int(m.size()); });
     app.expose("keys", [](const uniapi::json& any) { return int(any.size()); });
+    app.expose("list", [](std::vector<int> v) { return int(v.size()); });
+    app.expose("bytesOfList", [](std::map<std::string, std::vector<uint8_t>> m) { return int(m.size()); });
+    app.expose("pair", [](std::pair<int8_t, std::string> p) { return int(p.first); });
+    app.expose("numbers", [](Numbers n) { return n; });
     app.expose("withBytes", [](Tagged t) { return int(t.data.size()); });
 
     int passed = 0, failed = 0;
@@ -109,6 +136,27 @@ int main() {
             check(mode + "maps, plain JSON and binary data are taken as they come",
                   value(r["map"]) == 3 && value(r["json"]) == 2 && value(r["bytes"]) == 3,
                   r["map"].dump() + " " + r["json"].dump() + " " + r["bytes"].dump());
+            auto refused = [&](const char* what, const char* number, const char* where) {
+                check(mode + "a number out of range rejects the call: " + what,
+                      error(r[what]) == "argument 1: the number " + std::string(number) + " in \"" + where + "\" is out of the parameter's range",
+                      r[what].dump());
+            };
+            refused("bigInList", "2147483648", "[1]");
+            refused("hugeInList", "1e+300", "[0]");
+            refused("bigInMap", "256", "b[2]");
+            refused("bigInPair", "200", "[0]");
+            refused("bigInObject", "300", "level");
+            refused("negativeInObject", "-1", "id");
+            refused("hugeInObject", "1e+300", "time");
+            refused("bigInSet", "4294967296", "set[1]");
+            refused("bigAlone", "4294967297", "set[1]");
+            refused("bigKey", "4294967296", "map[1][0]");
+            refused("bigUnderKey", "4294967296", "map[0][1]");
+            refused("bigDeeper", "3000000000", "channels[1].volume");
+            check(mode + "numbers in range pass: the ends, fractions, sets and maps in another order, a limit of the type's own",
+                  value(r["fits"]) == uniapi::json::parse(R"({"percents":[0,44,100],"level":255,"id":4294967295,"time":-9007199254740991,"exact":1e300,)"
+                                                         R"("set":[44,300],"map":[[44,2],[300,1]],"percent":100})"),
+                  r["fits"].dump());
             std::printf("\nstrict calls (%s): %d passed, %d failed\n", strict ? "strict" : "loose", passed, failed);
             if (!keepOpen) {
                 app.quit();

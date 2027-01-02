@@ -115,6 +115,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1229,6 +1230,156 @@ void CompareFields(const json& given, const json& back, const std::string& path,
 
 void detail::checkKnownFields(const json& given, const json& decoded, size_t index) {
     CompareFields(given, decoded, "", index);
+}
+
+bool detail::mayNotFit(const json& value) {
+    if (value.is_number()) {
+        const double number = value.get<double>();
+        return !(number > -1 && number < 128);  // int8_t and uint8_t have the others
+    }
+    return value.is_structured() && std::any_of(value.begin(), value.end(), mayNotFit);
+}
+
+void detail::outOfRange(const json& number, const std::string& where, size_t index) {
+    const std::string place = !where.empty() && where[0] == '.' ? where.substr(1) : where;
+    throw std::invalid_argument("argument " + std::to_string(index + 1) + ": the number " + number.dump() +
+                                (place.empty() ? "" : " in \"" + place + "\"") + " is out of the parameter's range");
+}
+
+namespace {
+// An integer as its sign and its 64 bits: -1 and 2^64 - 1 are two different ones.
+using Integer = std::pair<bool, uint64_t>;
+
+Integer IntegerOf(const json& number) {
+    if (number.is_number_unsigned()) return {false, number.get<uint64_t>()};
+    const int64_t value = number.get<int64_t>();
+    return {value < 0, uint64_t(value)};
+}
+
+// What a number becomes as an integer that fits it (its fraction is cut off); nullopt if none does.
+std::optional<Integer> Fitting(const json& number) {
+    if (!number.is_number_float()) return IntegerOf(number);
+    const double whole = std::trunc(number.get<double>());
+    if (whole >= -0x1p63 && whole < 0) return Integer{true, uint64_t(int64_t(whole))};
+    if (whole >= 0 && whole < 0x1p64) return Integer{false, uint64_t(whole)};
+    return std::nullopt;
+}
+
+// What a number can become as an integer that doesn't fit it: its low bits, and, where it is too
+// large for the conversion itself, what processors make of it: the ends of the types, or 0.
+std::set<Integer> Mangled(const json& number) {
+    std::set<Integer> all;
+    const std::optional<Integer> whole = Fitting(number);
+    if (whole) {
+        for (const int size : {8, 16, 32, 64}) {
+            const uint64_t high = size == 64 ? 0 : ~uint64_t(0) << size;
+            all.insert({false, whole->second & ~high});
+            if (whole->second >> (size - 1) & 1) all.insert({true, whole->second | high});
+        }
+    }
+    if (number.is_number_float() && !(std::abs(number.get<double>()) < 0x1p31)) {
+        all.insert({false, 0});
+        all.insert({true, ~uint64_t(0)});
+        for (const int size : {8, 16, 32, 64}) {
+            const uint64_t half = uint64_t(1) << (size - 1);
+            all.insert({true, ~half + 1});        // -half
+            all.insert({false, half});
+            all.insert({false, half - 1});
+            all.insert({false, half - 1 + half});
+        }
+    }
+    if (whole) all.erase(*whole);
+    return all;
+}
+
+// The first of `given`'s numbers that is mangled in `back`, or its size. Not by place: a std::set
+// has an order of its own. If there is a number in `back` that is none of them, the app's from_json
+// changes them itself (limits them, say), and nothing is known.
+size_t FindMangledNumber(const std::vector<const json*>& given, const std::vector<const json*>& back) {
+    std::set<Integer> left;
+    for (const json* number : back) left.insert(IntegerOf(*number));
+    const std::set<Integer> all = left;
+    size_t first = given.size();
+    for (size_t i = 0; i < given.size(); ++i) {
+        const std::optional<Integer> whole = Fitting(*given[i]);
+        if (whole && all.count(*whole)) {
+            left.erase(*whole);
+            continue;
+        }
+        for (const Integer& integer : Mangled(*given[i])) {
+            if (!all.count(integer)) continue;
+            left.erase(integer);
+            first = std::min(first, i);
+        }
+    }
+    return left.empty() ? first : given.size();
+}
+
+// The numbers of a list, or the keys of a map's [key, value] pairs (`pairs`); empty if it holds
+// anything else (`integers`: than integers).
+std::vector<const json*> Numbers(const json& list, bool pairs, bool integers) {
+    std::vector<const json*> numbers;
+    for (const json& item : list) {
+        if (pairs && !(item.is_array() && item.size() == 2)) return {};
+        const json& number = pairs ? item[0] : item;
+        if (!(integers ? number.is_number_integer() : number.is_number())) return {};
+        numbers.push_back(&number);
+    }
+    return numbers;
+}
+
+// The first number of `given` that came back mangled, or null; `where` is then its place.
+const json* FindMangled(const json& given, const json& back, std::string& where) {
+    if (given.is_number() && back.is_number_integer()) {
+        return FindMangledNumber({&given}, {&back}) == 0 ? &given : nullptr;
+    }
+    if (given.is_object() && back.is_object()) {
+        for (auto it = given.begin(); it != given.end(); ++it) {
+            const auto found = back.find(it.key());
+            if (found == back.end()) continue;
+            if (const json* bad = FindMangled(it.value(), *found, where)) {
+                where = "." + it.key() + where;
+                return bad;
+            }
+        }
+        return nullptr;
+    }
+    if (!given.is_array() || !back.is_array()) return nullptr;
+    std::map<Integer, const json*> values;  // a map's, by key: it too has an order of its own
+    for (const bool pairs : {false, true}) {
+        const std::vector<const json*> numbers = Numbers(given, pairs, false), came = Numbers(back, pairs, true);
+        if (numbers.empty() || came.empty()) continue;
+        const size_t bad = FindMangledNumber(numbers, came);
+        if (bad < numbers.size()) {
+            where = "[" + std::to_string(bad) + (pairs ? "][0]" : "]");
+            return numbers[bad];
+        }
+        if (!pairs) return nullptr;
+        for (const json& item : back) values.emplace(IntegerOf(item[0]), &item[1]);
+        if (values.size() != back.size()) values.clear();  // a key twice: a list of pairs
+    }
+    for (size_t i = 0; i < given.size(); ++i) {
+        const json* bad = nullptr;
+        if (!values.empty()) {
+            const std::optional<Integer> key = Fitting(given[i][0]);
+            const auto found = key ? values.find(*key) : values.end();
+            bad = found == values.end() ? nullptr : FindMangled(given[i][1], *found->second, where);
+            if (bad) where = "[1]" + where;
+        } else if (i < back.size()) {
+            bad = FindMangled(given[i], back[i], where);
+        }
+        if (bad) {
+            where = "[" + std::to_string(i) + "]" + where;
+            return bad;
+        }
+    }
+    return nullptr;
+}
+}  // namespace
+
+void detail::checkIntegers(const json& given, const json& decoded, size_t index) {
+    std::string where;
+    if (const json* bad = FindMangled(given, decoded, where)) outOfRange(*bad, where, index);
 }
 
 void Reply::resolve(json value) const {
