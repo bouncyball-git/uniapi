@@ -251,6 +251,26 @@ endif()
 add_test(NAME updater.update COMMAND uniapi_updater_test $<TARGET_FILE:uniapi_release> ${uniapi_updater_test_extension})
 set_tests_properties(updater.update PROPERTIES TIMEOUT 200 RUN_SERIAL TRUE)
 
+# The remote test: uniapi::Remote's server and a page over it, with cpp-httplib's client in place of
+# a browser; then the same library in a real one, where there is one (Linux, macOS).
+if(TARGET uniapi_remote)
+    add_executable(uniapi_remote_test remote/main.cpp)
+    set_target_properties(uniapi_remote_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    target_include_directories(uniapi_remote_test PRIVATE "${PROJECT_SOURCE_DIR}/src")  # an app for both APIs (c_internal.hpp)
+    target_link_libraries(uniapi_remote_test PRIVATE uniapi uniapi_remote uniapi_httplib)
+    uniapi_embed(uniapi_remote_test remote_test_web "${CMAKE_CURRENT_SOURCE_DIR}/remote/web")
+    add_test(NAME remote COMMAND uniapi_remote_test)
+    set_tests_properties(remote PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    if(NOT WIN32)
+        find_program(UNIAPI_TEST_BROWSER NAMES google-chrome-stable google-chrome chromium chromium-browser microsoft-edge-stable firefox
+            DOC "The browser the remote test runs its page in")
+        if(UNIAPI_TEST_BROWSER)
+            add_test(NAME remote.browser COMMAND uniapi_remote_test --browser "${UNIAPI_TEST_BROWSER}")
+            set_tests_properties(remote.browser PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+        endif()
+    endif()
+endif()
+
 # The modal test (Linux): a modal window keeps clicks from the main window. GTK 3: clicks made
 # inside the app (modal/linux.cpp), automatic. GTK 4 can't make events: there ctest counts it as
 # skipped (exit code 3); --by-hand has you click.

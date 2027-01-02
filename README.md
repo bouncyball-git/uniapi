@@ -175,9 +175,10 @@ loader linked statically).
 
 | CMake option | Default | Effect |
 |---|---|---|
-| `UNIAPI_BUILD_EXAMPLES` | `ON` | Build the examples: `hello`, `hello_c`, `uniapi_stream`, `uniapi_pagestream`, `uniapi_logo`, `uniapi_notify`, `uniapi_tray` and `uniapi_underlay`. |
+| `UNIAPI_BUILD_EXAMPLES` | `ON` | Build the examples: `hello`, `hello_c`, `uniapi_stream`, `uniapi_pagestream`, `uniapi_logo`, `uniapi_notify`, `uniapi_tray`, `uniapi_remote` and `uniapi_underlay`. |
 | `UNIAPI_BUILD_TESTS` | `ON` | Build the tests (registered with CTest), the two checker apps and the latency probe. |
 | `UNIAPI_BUILD_TOOLS` | `ON` | Build `uniapi-release`, which makes the releases for [the updater](#the-updater-uniapi_updater-updaterincludeuniapiupdaterhpp). |
+| `UNIAPI_REMOTE` | `ON` | Have `uniapi_remote`, the app's pages in browsers on the network, for apps that link it (fetches cpp-httplib). |
 | `CMAKE_OSX_DEPLOYMENT_TARGET` | `14.0` | macOS only: the oldest macOS the programs run on (14 or later). |
 | `UNIAPI_GTK` | `auto` | Linux only: `auto` uses GTK 4 + `webkitgtk-6.0` if installed, GTK 3 + `webkit2gtk-4.1` otherwise; `4` or `3` insists on one. CMake prints which it took. |
 | `UNIAPI_STREAM_EMBED_WEB` | `ON` | Compile uniapi_stream's `web/` folder into the program. `OFF` reads it from the source folder instead, so you can edit HTML/JS and press F5 without rebuilding. |
@@ -433,7 +434,9 @@ an unknown field, and the default letting them through), `uniapi_permissions_tes
 (`allow()`: what each page may use, and a page that changes its address, rewrites itself or
 comes Back under another's name keeping its own rights), `uniapi_tray_test --exit` (icons in the real tray, their menus chosen through the platform
 where it can be driven, `remove()` and the App's end taking them away, the C API; it is skipped
-where the desktop has no tray), `uniapi_updater_files_test` (no window: releases and
+where the desktop has no tray), `uniapi_remote_test` (the remote's server as a browser would ask it and as
+it shouldn't, a page's calls, data and streams, the limits; `--browser <program>`: the page in
+Chrome or Firefox; `--serve`: in a browser of yours), `uniapi_updater_files_test` (no window: releases and
 archives to take or refuse, and the swap with the process ended before every change it makes) and
 `uniapi_updater_test` (real apps that update themselves from a server on this machine, also
 to a version that doesn't come up; ctest gives it its arguments; passed on Linux, Windows and
@@ -812,6 +815,58 @@ uniapi-release make --id org.example.mixer --version 1.4.0 --notes notes.txt \
   desktop entry isn't replaced: it holds the path of the place it was installed to. A macOS app is
   replaced as a whole (`macos-arm64=dist/Mixer.app`), whatever name the person gave the `.app`.
 - C: `uniapi/updater.h` (`uniapi_updater_new`, `_check`, `_download`, `_restart`...).
+
+### The remote: the app in browsers (`uniapi_remote`, `remote/include/uniapi/remote.hpp`)
+
+*API guide: [The app in browsers](https://bouncyball-git.github.io/uniapi/doc/api.html#remote)*
+
+The app's pages in ordinary browsers on the local network, a phone's or a tablet's for instance,
+beside its own window:
+
+```cpp
+#include <uniapi/remote.hpp>                 // target_link_libraries(myapp PRIVATE uniapi_remote)
+
+uniapi::RemoteOptions options;
+options.port = 8330;
+options.hint = "The code is in the app: Options, Remote.";   // on the page that asks for it
+options.allow = {"volume.*", "state"};       // what a browser may use; nothing until named
+options.remember = "remote";                 // keeps port and code between runs
+uniapi::Remote remote(app, options);         // off until start()
+remote.onBrowser = [&](uniapi::Window& w) { meters.addWindow(w); };   // streams go there too
+remote.onChange = [&] { app.emit("remote", remote.browsers().size()); };
+remote.start();                              // throws if another program has the port
+std::string svg = remote.qr();               // scan it with a phone, or open remote.urls()
+std::string code = remote.code();            // and type "ABCD-2345"
+```
+
+- A part of its own: only apps that link `uniapi_remote` carry it, and the web server with it
+  ([cpp-httplib](https://github.com/yhirose/cpp-httplib), MIT, fetched and pinned;
+  `UNIAPI_REMOTE=OFF` leaves the part out of the build).
+- **The same page, the same `uniapi.js`**: calls, events, binary values, streams and sinks work
+  over a WebSocket and plain requests, without shared memory. `app.remote` is true there, and
+  `navigate()`, `close()` and a reload work. When the app goes, pending calls are rejected and a
+  cover says so until it answers again; a page that wants to say it itself prevents the window's
+  event `uniapi-lost`.
+- **A browser's page is a `Window`** with `remote()` true, for as long as it is open:
+  `app.windows()` lists it, `app.sender()` names it in a handler, `emit`, `call` and its own
+  `expose` reach it. Setting its title or size does nothing. In a stream it holds nothing up: it
+  gets copies, and a phone that is slow or asleep misses frames, never the last one.
+- **What it may do is yours to say**: `allow` names the functions, events and sinks (`"*"`:
+  everything); `App::allow`'s rules count besides. Leave out what belongs at the computer: a
+  function that opens a file dialog opens it there.
+- **Who gets in**: whoever types the code or opens the link with it (the QR code). The browser
+  then keeps a cookie; `newCode()` throws everybody out. An address may try ten wrong codes a
+  minute, only private networks are answered (`anyNetwork`), and at most `maxBrowsers` pages (8)
+  are open at a time.
+- **It is plain HTTP**: somebody who can listen in on the network can read all of it, the code too.
+  Use it in networks you trust, or put a server with HTTPS in front (`address = "127.0.0.1"`; it must
+  pass the `Host` header and WebSockets on).
+- `App::allow`'s rules by page are no protection here: which page it is, a browser says itself. What no
+  browser may do, leave out of `RemoteOptions::allow`.
+- Every app's default port is 8330: give yours one of its own, or let people change it (`setPort`).
+  On Windows and macOS the firewall asks the person once whether the app may be reached.
+- `examples/uniapi_remote`: a volume set in the window and on a phone. C: `uniapi/remote.h`
+  (`uniapi_remote_new`, `_start`, `_stop`, `_code`, `_qr`, `_browsers`...).
 
 ### Notifications
 
@@ -1373,6 +1428,7 @@ examples/uniapi_pagestream/  the same benchmark page to page (Sink::addWindow)
 examples/uniapi_logo/    the logo's versions and sizes on changing backgrounds
 examples/uniapi_notify/  a notification from C++ (the app's name and icon as the desktop shows them)
 examples/uniapi_tray/    an icon in the tray with a menu; closing the window hides it
+examples/uniapi_remote/  the app's page in browsers on the network
 examples/uniapi_underlay/  a native layer under the page (Direct3D 11, Metal, OpenGL)
 doc/logo/                the logo: make.py (its source), SVGs (uniapi-name*.svg: with its name; tagline.svg), PNGs, uniapi.ico, colors.json, name.json/.js, name-fit.js
 tests/selftest/          API test (uniapi_test), C++20 (run with ctest)
@@ -1388,10 +1444,12 @@ tests/placement/         placement test: position, size, state, remembered (run 
 tests/trayicon/          tray test: icons, menus, removal, the C API (run with ctest)
 tests/permissions/       permissions test: App::allow and the ways round it (run with ctest)
 tests/updater/           updater tests: releases, the swap, real updates (`ctest -R updater`)
+tests/remote/            remote test: the server, the code, a page over it, real browsers (`ctest -R remote`)
 tests/strict/            strict calls test: strictCalls on and off (run with ctest)
 tests/modal/             modal test (Linux): a modal window keeps clicks from the main window
 tests/drop/              drop test (Linux): files dragged onto a window, on a hidden screen (run with ctest)
 tray/                    the tray: uniapi_tray, linked by apps that use it (tray.hpp, tray.h)
+remote/                  the remote: uniapi_remote, linked by apps that use it (remote.hpp, remote.h); web/: what browsers get
 updater/                 the updater: uniapi_updater, linked by apps that use it (updater.hpp, updater.h); release/: uniapi-release; monocypher/: Ed25519 (BSD-2-Clause or CC0)
 tests/checker/           checker app: the checks by hand (dialogs, alert, window), C++
 tests/checker_c/         the same through the C API

@@ -1039,6 +1039,9 @@ void uniapi_window_on_disconnect(uniapi_window* window, uniapi_page_handler hand
 int uniapi_window_connected(const uniapi_window* window) {
     return Guard(0, [&] { return window && WindowOf(window)->connected() ? 1 : 0; });
 }
+int uniapi_window_remote(const uniapi_window* window) {
+    return Guard(0, [&] { return window && WindowOf(window)->remote() ? 1 : 0; });
+}
 char* uniapi_window_page(const uniapi_window* window) {
     return Guard<char*>(nullptr, [&] {
         if (!window) throw std::invalid_argument("uniapi_window_page: no window");

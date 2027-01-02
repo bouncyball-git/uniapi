@@ -440,6 +440,8 @@ public:
     // slowest page sets the pace; a page that isn't connected doesn't hold anything up. Throws
     // std::invalid_argument if that window has a stream of this name already (or is another
     // App's). Replacing the stream (stream() with its name again) keeps the windows it reaches.
+    // A browser's page (Window::remote) holds nothing up: it gets copies, and one that can't
+    // keep up misses frames, never the last one.
     void addWindow(Window& window);
     // That window's page gets no more frames (the frames it has, it hands back as usual). Any
     // window, the one that created it too; the stream still belongs to that one.
@@ -505,7 +507,7 @@ public:
     // the pace; a page that isn't connected doesn't hold anything up. Throws
     // std::invalid_argument for the sink's own window, a window that receives a stream of this
     // name already, or another App's. Replacing the sink (sink() with its name again) keeps the
-    // windows it reaches.
+    // windows it reaches. A browser's page (Window::remote) gets copies, as of a stream.
     void addWindow(Window& window);
     // That window's page gets no more of its slots (the ones it has, it hands back as usual).
     // Any thread, as release().
@@ -802,6 +804,10 @@ public:
     std::function<void(const std::string& page)> onDisconnect;  // that page went away
     bool connected() const;
     const std::string& page() const;
+    // Whether it is a browser's page rather than a window of this desktop (uniapi::Remote,
+    // uniapi/remote.hpp). What is about a window does nothing there (setTitle, setSize, show...),
+    // and it has no size or position; navigate() and close() work.
+    bool remote() const;
     // Whether streams use shared memory with the current page (a page that didn't receive its
     // shared regions falls back to fetching; each new page tries again).
     bool sharedMemory() const;

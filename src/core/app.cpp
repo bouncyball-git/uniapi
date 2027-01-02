@@ -38,7 +38,9 @@
 //                 done {transfer: [h]}   C++ let go of the values the page passed in these
 //                                        handouts (once for each value)
 // A stream may reach several windows' pages (Stream::addWindow): each gets the same frames, in
-// its own messages, and the slot is free again once every page it went to released it.
+// its own messages, and the slot is free again once every page it went to released it. A browser's
+// page (uniapi_remote: another computer, perhaps asleep) mustn't hold up the others: it gets copies,
+// numbered apart from the slots, and while it has them all only the newest frame waits for it.
 // Every stream gets a new id when it is created or replaced, so messages about a replaced
 // stream can't touch its successor. Shared regions arrive tagged {stream, id, slot}, and not
 // necessarily in order with the messages: the page waits for a region it doesn't have yet.
@@ -103,6 +105,7 @@
 // Either way, messages after one whose values aren't there yet wait, so their order is kept.
 
 #include "core/asset_bytes.hpp"
+#include "core/attach.hpp"
 #include "core/backend.hpp"
 #include "core/desktop.hpp"
 #include "core/ending.hpp"
@@ -588,6 +591,14 @@ struct Stream::Impl {
         bool active = true;        // false: removed, but its page still holds slots (it hands them back)
         bool pageFetches = false;  // its current page didn't get the regions and fetches instead
         uint64_t held = 0;         // the slots with its page, one bit each (64 slots at most)
+        // A browser's page (Copies): what it has, by the number it knows it by (null: free), and
+        // the newest frame it had no number free for. It never holds a slot.
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> copies{};
+        std::shared_ptr<const std::vector<uint8_t>> latest{};
+        json latestMeta{};
+        bool Holds() const {
+            return held != 0 || std::any_of(copies.begin(), copies.end(), [](const auto& c) { return c != nullptr; });
+        }
     };
 
     Window::Impl* window = nullptr;  // the window it belongs to (its streams hold it)
@@ -613,6 +624,9 @@ struct Stream::Impl {
         }
         return nullptr;
     }
+    bool Copies(const Target& t) const;  // another window's, in a browser (after Window::Impl)
+    void SendCopy(Target& t, std::shared_ptr<const std::vector<uint8_t>> bytes, const json& meta);
+    void PostSlotFreed();  // tells C++ later, if it waits for a slot
     bool SharedWith(const Target& t) const { return allocated && shared && !t.pageFetches; }
     json Info(const Target& t) const {
         return {{"name", name}, {"id", id}, {"slots", slotCount}, {"shared", SharedWith(t)}};
@@ -847,6 +861,8 @@ struct Window::Impl : std::enable_shared_from_this<Window::Impl> {
     detail::BackendWindow* window = nullptr;      // its window: the main window's adapter, or `own`
     std::unique_ptr<detail::BackendWindow> own;   // a further window's
     bool main = false;
+    bool remote = false;                  // a browser's page (AttachWindow)
+    std::vector<std::string> remoteNames;  // ...which may use these names only, whatever App::allow says
 
     std::map<std::string, Handler, std::less<>> functions;
     std::map<std::string, std::function<void(const json&)>, std::less<>> events;
@@ -925,6 +941,7 @@ struct Window::Impl : std::enable_shared_from_this<Window::Impl> {
     void OnDocument(const std::string& path);
     const std::string& DocumentFile();
     const std::vector<std::string>* PageRule();  // the names its page may use; none: no rule fits it
+    bool RemoteAllowed(std::string_view name) const;  // not a browser, or one that may use it
     bool Allowed(std::string_view name);  // the page may use this name
     bool May(std::string_view name);      // ...which it asked for: a refusal is reported
     std::string Refusal(std::string_view name);
@@ -1036,6 +1053,10 @@ struct App::Impl {
         }
         return nullptr;
     }
+    // A further window: `open` makes its native one. names: a browser's page may use these only.
+    static Window& Adopt(const std::shared_ptr<Impl>& program, const std::vector<std::string>* names,
+                         const std::function<std::unique_ptr<detail::BackendWindow>(detail::BackendEvents)>& open);
+    void ServeFile(const std::string& path, detail::Response& response) const;  // the app's or the library's
     // A further window that closed: destroyed (out of the platform's close event, see OnClosed).
     void Remove(Window::Impl* link) {
         auto it = std::find_if(windows.begin(), windows.end(), [&](const auto& w) { return w->internal() == link; });
@@ -1401,9 +1422,43 @@ Stream::Impl::~Impl() {
     }
 }
 
+bool Stream::Impl::Copies(const Target& t) const { return t.window != window && t.window->remote; }
+
+// A frame for a browser's page: under a number it has free, or kept as the newest until it has one.
+void Stream::Impl::SendCopy(Target& t, std::shared_ptr<const std::vector<uint8_t>> bytes, const json& meta) {
+    t.copies.resize(size_t(slotCount));
+    const auto place = std::find(t.copies.begin(), t.copies.end(), nullptr);
+    if (place == t.copies.end()) {
+        t.latest = std::move(bytes);
+        t.latestMeta = meta;
+        return;
+    }
+    const size_t size = bytes->size();
+    *place = std::move(bytes);
+    t.window->Send({{"t", "frame"}, {"stream", name}, {"id", id}, {"slot", place - t.copies.begin()},
+                    {"size", size}, {"meta", meta}});
+}
+
+// onSlotFreed, if C++ waits for a slot: later, as it may replace this very stream.
+void Stream::Impl::PostSlotFreed() {
+    if (!waiting) return;
+    waiting = false;
+    App::Impl* program = window->app.get();
+    const uint64_t streamId = id;
+    if (!program->backend) return;
+    program->backend->Post([program, streamId] {
+        Stream::Impl* stream = program->StreamById(streamId);
+        if (!stream || !stream->owner) return;
+        auto onSlotFreed = stream->owner->onSlotFreed;
+        if (onSlotFreed) RunGuarded("onSlotFreed", onSlotFreed);
+    });
+}
+
 void Stream::Impl::ResetForNewPage(Window::Impl* w) {
     Target* t = TargetOf(w);
     if (!t) return;
+    t->copies.clear();
+    t->latest.reset();
     const bool freed = DropHeld(*t);
     t->pageFetches = !w->useShared;  // a web view without shared memory fetches
     const bool active = t->active;
@@ -1412,25 +1467,24 @@ void Stream::Impl::ResetForNewPage(Window::Impl* w) {
         waiting = false;  // its own page starts again (onConnect)
     } else if (freed && waiting) {
         // Another window's page (or its own, removed from it) went away holding slots the others
-        // had handed back: tell C++, later (this runs inside the platform's navigation or close
-        // event, and onSlotFreed may replace this very stream).
-        waiting = false;
-        App::Impl* program = window->app.get();
-        const uint64_t streamId = id;
-        if (program->backend) {
-            program->backend->Post([program, streamId] {
-                Stream::Impl* stream = program->StreamById(streamId);
-                if (!stream || !stream->owner) return;
-                auto onSlotFreed = stream->owner->onSlotFreed;
-                if (onSlotFreed) RunGuarded("onSlotFreed", onSlotFreed);
-            });
-        }
+        // had handed back (inside the platform's navigation or close event).
+        PostSlotFreed();
     }
 }
 
 void Stream::Impl::Release(Window::Impl* w, int index) {
     Target* t = TargetOf(w);
     if (!t || index < 0 || size_t(index) >= slots.size()) return;  // slots: empty until allocated
+    if (Copies(*t)) {
+        if (size_t(index) >= t->copies.size() || !t->copies[size_t(index)]) return;
+        t->copies[size_t(index)].reset();
+        if (!t->active) {
+            if (!t->Holds()) RemoveTarget(w);
+        } else if (t->latest) {
+            SendCopy(*t, std::move(t->latest), t->latestMeta);
+        }
+        return;
+    }
     const uint64_t bit = uint64_t(1) << index;
     if (!(t->held & bit)) return;
     t->held &= ~bit;
@@ -1475,8 +1529,14 @@ bool Stream::Impl::Relay(int index, uint8_t* bytes, std::shared_ptr<std::vector<
                           {"size", size}, {"meta", meta}};
     const uint64_t bit = uint64_t(1) << index;
     bool sent = false;
+    std::shared_ptr<const std::vector<uint8_t>> copy = upload;  // for browsers (an upload is exactly the frame)
     for (Target& t : targets) {
         if (!t.active || t.window->pageState != Window::Impl::PageState::Connected) continue;
+        if (Copies(t)) {
+            if (!copy) copy = std::make_shared<std::vector<uint8_t>>(bytes, bytes + size);
+            SendCopy(t, copy, meta);
+            continue;
+        }
         t.held |= bit;
         t.window->Send(message);
         sent = true;
@@ -1502,8 +1562,8 @@ bool Stream::shared() const {
     const Impl& s = *impl_;
     if (s.window) UiOnly(*s.window, "Stream::shared");
     if (!s.allocated || !s.shared) return false;
-    for (const Impl::Target& t : s.targets) {
-        if (t.active && t.window->pageState != Window::Impl::PageState::None && t.pageFetches) return false;
+    for (const Impl::Target& t : s.targets) {  // (a browser's page gets copies and slows nobody)
+        if (t.active && t.window->pageState != Window::Impl::PageState::None && t.pageFetches && !s.Copies(t)) return false;
     }
     return true;
 }
@@ -1587,10 +1647,23 @@ bool Stream::publish(const Slot& slot, size_t size, const json& meta) {
     const json message = {{"t", "frame"}, {"stream", s.name}, {"id", s.id}, {"slot", slot.index},
                           {"size", size}, {"meta", meta}};
     const uint64_t bit = uint64_t(1) << slot.index;
+    bool held = false;
+    std::shared_ptr<const std::vector<uint8_t>> copy;  // for the browsers, one for all
     for (Impl::Target& t : s.targets) {
         if (!t.active || t.window->pageState != Window::Impl::PageState::Connected) continue;
+        if (s.Copies(t)) {
+            if (!copy) copy = std::make_shared<std::vector<uint8_t>>(data.data, data.data + size);
+            s.SendCopy(t, copy, meta);
+            continue;
+        }
+        held = true;
         t.held |= bit;
         t.window->Send(message);
+    }
+    if (!held) {  // only browsers got it: the slot is free again
+        data.state = Impl::State::Free;
+        ++s.delivered;
+        s.PostSlotFreed();
     }
     return true;
 }
@@ -1633,7 +1706,8 @@ void Stream::removeWindow(Window& other) {
     }
     Impl::Target* t = s.TargetOf(other.internal());
     if (!t || !t->active) return;
-    if (t->held == 0) {
+    t->latest.reset();
+    if (!t->Holds()) {
         if (t->window == s.window) {
             t->active = false;  // it stays in its own window's list; added back with addWindow
         } else {
@@ -1842,7 +1916,8 @@ void Sink::removeWindow(Window& other) {
     if (!s.relay) return;
     Stream::Impl::Target* t = s.relay->TargetOf(other.internal());
     if (!t || !t->active) return;
-    if (t->held == 0) {
+    t->latest.reset();
+    if (!t->Holds()) {
         s.relay->RemoveTarget(t->window);
     } else {
         t->active = false;  // out once its page has handed its slots back (or went away)
@@ -2072,6 +2147,8 @@ bool Window::sendDom(const std::function<void(DomCommandWriter&)>& write) {
     }
     return impl_->dom->publish(slot, writer.size());
 }
+
+bool Window::remote() const { return impl_->remote; }
 
 bool Window::connected() const {
     UiOnly(*impl_, "Window::connected");
@@ -2384,19 +2461,41 @@ Window& App::openWindow(WindowOptions options) {
     Impl& program = *app_;
     UiOnly(&program, "App::openWindow");
     if (options.modal) options.owned = true;
+    Window& window = Impl::Adopt(app_, nullptr, [&](detail::BackendEvents events) {
+        return program.backend->OpenWindow(options, std::move(events));
+    });
+    if (!options.rememberPlacement.empty()) window.internal()->RestorePlacement(options.rememberPlacement);
+    return window;
+}
+
+Window& App::Impl::Adopt(const std::shared_ptr<Impl>& program, const std::vector<std::string>* names,
+                         const std::function<std::unique_ptr<detail::BackendWindow>(detail::BackendEvents)>& open) {
     auto link = std::make_shared<Window::Impl>();
-    link->app = app_;
+    link->app = program;
+    if (names) {
+        link->remote = true;
+        link->remoteNames = *names;
+    }
     std::unique_ptr<Window> window(new Window(link));
     link->owner = window.get();
-    link->own = program.backend->OpenWindow(options, link->Events());
+    link->own = open(link->Events());
     if (!link->own) throw std::runtime_error("openWindow: the system couldn't make the window");
     link->window = link->own.get();
     link->dom = &window->stream(std::string(kDomStream), kDomSlotBytes, kDomSlots);
-    if (!options.rememberPlacement.empty()) link->RestorePlacement(options.rememberPlacement);
     Window& result = *window;
-    program.windows.push_back(std::move(window));
+    program->windows.push_back(std::move(window));
     return result;
 }
+
+// For optional parts (attach.hpp).
+Window& detail::AttachWindow(App& app, const std::vector<std::string>& names,
+                             const std::function<std::unique_ptr<BackendWindow>(BackendEvents)>& open) {
+    return App::Impl::Adopt(app.internal()->app, &names, open);
+}
+void detail::ServeFile(App& app, const std::string& path, Response& response) {
+    app.internal()->app->ServeFile(path, response);
+}
+const AppOptions& detail::OptionsOf(const App& app) { return app.internal()->app->options; }
 
 Window* App::sender() const {
     UiOnly(app_.get(), "App::sender");
@@ -2858,7 +2957,12 @@ const std::vector<std::string>* Window::Impl::PageRule() {
     return names;
 }
 
+bool Window::Impl::RemoteAllowed(std::string_view name) const {
+    return !remote || std::any_of(remoteNames.begin(), remoteNames.end(), [&](const std::string& n) { return Fits(n, name); });
+}
+
 bool Window::Impl::Allowed(std::string_view name) {
+    if (!RemoteAllowed(name)) return false;
     if (app->allowed.empty()) return true;
     const std::vector<std::string>* names = PageRule();
     return names && std::any_of(names->begin(), names->end(), [&](const std::string& n) { return Fits(n, name); });
@@ -2869,13 +2973,16 @@ bool Window::Impl::May(std::string_view name) {
     constexpr size_t kReported = 100;  // a page asking for ever new names doesn't fill stderr
     if (app->refusals.size() < kReported) {
         std::string what = Refusal(name);
-        if (DocumentFile().empty()) {
+        const char* see = "App::allow";
+        if (!RemoteAllowed(name)) {
+            see = "RemoteOptions::allow";
+        } else if (DocumentFile().empty()) {
             what += " (its address isn't a file's exact name: " + Dump(document.substr(0, 200)) + ")";
         } else if (!PageRule()) {
             what += " (no rule for this page)";
         }
         if (app->refusals.insert(what).second) {
-            std::fprintf(stderr, "uniapi: %s; see App::allow\n", what.c_str());
+            std::fprintf(stderr, "uniapi: %s; see %s\n", what.c_str(), see);
             if (app->refusals.size() == kReported) std::fprintf(stderr, "uniapi: further refusals aren't reported\n");
         }
     }
@@ -2883,6 +2990,7 @@ bool Window::Impl::May(std::string_view name) {
 }
 
 std::string Window::Impl::Refusal(std::string_view name) {
+    if (!RemoteAllowed(name)) return "a browser may not call " + Dump(std::string(name.substr(0, 200)));
     const std::string& file = DocumentFile();
     return (file.empty() ? std::string("this page") : Dump(file)) + " may not call " + Dump(std::string(name.substr(0, 200)));
 }
@@ -3447,6 +3555,16 @@ void Window::Impl::OnRequest(detail::Request& request, detail::Response& respons
         uint64_t index = 0;
         if (!stream || !ParseNumber(rest.substr(slash + 1), index) || index >= stream->slots.size()) return;
         const Stream::Impl::Target* target = stream->TargetOf(this);
+        if (target && stream->Copies(*target)) {  // a browser's: the copy it was sent
+            if (index >= target->copies.size() || !target->copies[size_t(index)]) return;
+            const auto& copy = target->copies[size_t(index)];
+            response.status = 200;
+            response.mimeType = "application/octet-stream";
+            response.data = copy->data();
+            response.size = copy->size();
+            response.keepAlive = copy;
+            return;
+        }
         if (!target || !(target->held & (uint64_t(1) << index))) return;  // not with this page
         Stream::Impl::SlotData& slot = stream->slots[size_t(index)];
         if (slot.state != Stream::Impl::State::WithPage) return;
@@ -3465,6 +3583,11 @@ void Window::Impl::OnRequest(detail::Request& request, detail::Response& respons
         return;
     }
 
+    app->ServeFile(clean, response);
+}
+
+// The file at a decoded path ("/css/app.css"; "/": index.html), if there is one.
+void App::Impl::ServeFile(const std::string& clean, detail::Response& response) const {
     if (clean.rfind(kLibraryPrefix, 0) == 0) {
         if (const Asset* asset = FindLibraryAsset(std::string_view(clean).substr(kLibraryPrefix.size()))) {
             Serve(*asset, response);
@@ -3482,13 +3605,13 @@ void Window::Impl::OnRequest(detail::Request& request, detail::Response& respons
         return;
     }
 
-    if (const Asset* asset = FindAsset(app->assets, relative)) {
+    if (const Asset* asset = FindAsset(assets, relative)) {
         Serve(*asset, response);
         return;
     }
-    if (!app->assetDirectory.empty()) {
+    if (!assetDirectory.empty()) {
         std::filesystem::path file =
-            std::filesystem::u8path(app->assetDirectory) / std::filesystem::u8path(relative);
+            std::filesystem::u8path(assetDirectory) / std::filesystem::u8path(relative);
         std::error_code error;
         if (!std::filesystem::is_regular_file(file, error)) return;  // a folder opens as a stream on Linux
         std::ifstream in(file, std::ios::binary);

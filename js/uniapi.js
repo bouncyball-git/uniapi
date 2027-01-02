@@ -157,6 +157,9 @@
                 onRegion: (listener) => regionListeners.push(listener),
             };
         }
+        // A browser (uniapi::Remote): the app's server put its transport (remote/web/remote.js)
+        // before this script. It also has url (where this page's own requests go) and onClose.
+        if (typeof window.__uniapiRemote === 'function') return window.__uniapiRemote();
         throw new Error('uniapi: this page is not running inside a uniapi app');
     }
 
@@ -256,6 +259,7 @@
         if (connected) throw new Error('uniapi: connect() was already called on this page');
         if (window.top !== window) throw new Error('uniapi: connect() works in the top-level page, not in an iframe');
         const transport = createTransport();
+        const requestUrl = transport.url || ((path) => path);
         connected = true;
         const pageName = options.page || 'page';
         const exposed = new Map();        // functions C++ may call
@@ -263,6 +267,8 @@
         const streamHandlers = new Map([[DOM_STREAM, createDomApplier()]]);
         const pendingCalls = new Map();   // id -> { resolve, reject }
         let nextCallId = 1;
+        let lost = false;                 // the connection to the app ended (a browser's only)
+        const lostError = () => new Error('the connection to the app is lost');
 
         // Streams by name: { id, slots, shared }. A replaced stream gets a new id.
         const streams = new Map();
@@ -333,7 +339,7 @@
             // WebKitGTK crashes reading a Blob request body in the app (2.52), so send its bytes.
             if (typeof Blob !== 'undefined' && body instanceof Blob) body = await body.arrayBuffer();
             const id = await sessionKnown;
-            const response = await fetch(`/uniapi/upload/${id}/${number}`, {
+            const response = await fetch(requestUrl(`/uniapi/upload/${id}/${number}`), {
                 method: 'POST',
                 body,
                 headers: { 'Content-Type': 'application/octet-stream' },
@@ -777,7 +783,7 @@
         let inboundQueued = 0;
 
         async function download(token) {
-            const response = await fetch(`/uniapi/download/${encodeURIComponent(token)}`);
+            const response = await fetch(requestUrl(`/uniapi/download/${encodeURIComponent(token)}`));
             if (!response.ok) throw new Error(`receiving binary data failed (${response.status})`);
             return new Uint8Array(await response.arrayBuffer());
         }
@@ -793,7 +799,7 @@
                 return new Uint8Array(buffer, offset, size);
             }
             giveUpTransfers();
-            const response = await fetch(`/uniapi/transfer/${id}`);
+            const response = await fetch(requestUrl(`/uniapi/transfer/${id}`));
             if (!response.ok) throw new Error(`receiving binary data failed (${response.status})`);
             return new Uint8Array(await response.arrayBuffer());
         }
@@ -962,7 +968,7 @@
                         }
                     }
                     if (!bytes) {
-                        const response = await fetch(`/uniapi/stream/${encodeURIComponent(stream)}/${slot}`);
+                        const response = await fetch(requestUrl(`/uniapi/stream/${encodeURIComponent(stream)}/${slot}`));
                         if (!response.ok) throw new Error(`fetching stream data failed (${response.status})`);
                         bytes = new Uint8Array(await response.arrayBuffer());
                     }
@@ -1060,7 +1066,17 @@
             }
         }
 
+        if (transport.onClose) {
+            transport.onClose(() => {
+                lost = true;
+                const pending = [...pendingCalls.values()];
+                pendingCalls.clear();
+                pending.forEach(({ reject }) => reject(lostError()));
+            });
+        }
+
         function call(fn, ...args) {
+            if (lost) return Promise.reject(lostError());
             const id = nextCallId++;
             return new Promise((resolve, reject) => {
                 pendingCalls.set(id, { resolve, reject });
@@ -1182,6 +1198,9 @@
             show() {
                 send({ t: 'show' });
             },
+            // Whether this page is in a browser (uniapi::Remote) rather than a window of the app:
+            // there the app's file dialogs and window functions act on its own computer, if at all.
+            remote: !!transport.remote,
             ready,
             capabilities,
         };

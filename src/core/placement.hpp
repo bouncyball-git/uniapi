@@ -9,6 +9,7 @@
 
 #include "core/backend.hpp"
 
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,6 +32,9 @@ std::optional<SavedPlacement> ParsePlacement(std::string_view text);  // nothing
 // first), its title bar's top-left part on a screen, else no position (centred). Without
 // screens: no position, unless keepPosition (the window not open yet: the backend checks it then).
 SavedPlacement FitPlacement(SavedPlacement placement, const std::vector<Rect>& screens, bool keepPosition);
+
+// A file of this program's own in the user's config folder: <config>/<program>/<name>. Empty: none.
+std::filesystem::path ConfigFile(const char* name);
 
 // The placements remembered, by name, in <config>/<program>/uniapi-placement.json. Safe from any
 // thread.

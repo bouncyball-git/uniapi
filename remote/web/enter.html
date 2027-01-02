@@ -1,0 +1,26 @@
+<!doctype html>
+<!--
+  Copyright (C) 2027 bouncyball
+  Licensed under the Apache License, Version 2.0; see the LICENSE file at the project's root.
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>%NAME%</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/uniapi/remote/enter.css">
+</head>
+<body>
+<form action="/uniapi/remote/enter" method="post" autocomplete="off">
+<h1>%NAME%</h1>
+<p>%HINT%</p>
+<p class="bad" role="alert">%SAY%</p>
+<input name="code" aria-label="Code" autofocus autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="12" required>
+<button>Open</button>
+</form>
+<script src="/uniapi/remote/enter.js"></script>
+</body>
+</html>

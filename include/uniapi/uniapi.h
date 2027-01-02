@@ -474,6 +474,7 @@ int uniapi_window_call(uniapi_window* window, const char* function, const char* 
 void uniapi_window_on_connect(uniapi_window* window, uniapi_page_handler handler, void* user);
 void uniapi_window_on_disconnect(uniapi_window* window, uniapi_page_handler handler, void* user);
 int uniapi_window_connected(const uniapi_window* window);
+int uniapi_window_remote(const uniapi_window* window); /* 1: a browser's page (uniapi/remote.h), no window here */
 char* uniapi_window_page(const uniapi_window* window); /* as uniapi_page; free it */
 int uniapi_window_shared_memory(const uniapi_window* window);
 char* uniapi_window_shared_bytes(uniapi_window* window, size_t size, unsigned char** data); /* see uniapi_shared_bytes */

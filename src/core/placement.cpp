@@ -116,14 +116,7 @@ fs::path ConfigDirectory() {
 #endif
 }
 
-fs::path PlacementsFile() {
-    const fs::path config = ConfigDirectory();
-    if (config.empty()) return {};
-    fs::path program = fs::u8path(executablePath()).filename();
-    if (program.extension() == ".exe" || program.extension() == ".EXE") program.replace_extension();
-    if (program.empty()) program = "uniapi";
-    return config / program / "uniapi-placement.json";
-}
+fs::path PlacementsFile() { return ConfigFile("uniapi-placement.json"); }
 
 json ReadPlacements(const fs::path& file) {
     std::ifstream in(file, std::ios::binary);
@@ -134,6 +127,15 @@ json ReadPlacements(const fs::path& file) {
 }
 
 }  // namespace
+
+fs::path ConfigFile(const char* name) {
+    const fs::path config = ConfigDirectory();
+    if (config.empty()) return {};
+    fs::path program = fs::u8path(executablePath()).filename();
+    if (program.extension() == ".exe" || program.extension() == ".EXE") program.replace_extension();
+    if (program.empty()) program = "uniapi";
+    return config / program / name;
+}
 
 std::optional<SavedPlacement> RememberedPlacement(const std::string& name) {
     std::lock_guard<std::mutex> lock(placementsMutex);

@@ -34,9 +34,10 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND (CMAKE_SYSTEM_NAME STREQUAL 
     endforeach()
 endif()
 
-option(UNIAPI_BUILD_EXAMPLES "Build the examples in examples/ (hello, hello_c, uniapi_stream, uniapi_pagestream, uniapi_logo, uniapi_notify, uniapi_tray, uniapi_underlay)" ON)
+option(UNIAPI_BUILD_EXAMPLES "Build the examples in examples/ (hello, hello_c, uniapi_stream, uniapi_pagestream, uniapi_logo, uniapi_notify, uniapi_tray, uniapi_remote, uniapi_underlay)" ON)
 option(UNIAPI_BUILD_TESTS "Build the tests in tests/ (self-test, C API test) and register them with CTest" ON)
 option(UNIAPI_BUILD_TOOLS "Build uniapi-release, which makes the updater's releases" ON)
+option(UNIAPI_REMOTE "Have uniapi_remote, the app's pages in browsers on the network, for apps that link it (fetches cpp-httplib)" ON)
 
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
@@ -361,6 +362,10 @@ add_subdirectory(tray)
 # The updater, linked by apps that bring themselves up to date (uniapi_updater), and
 # uniapi-release, which makes their releases.
 add_subdirectory(updater)
+# The app's pages in browsers on the network, linked by apps that offer it (uniapi_remote).
+if(UNIAPI_REMOTE)
+    add_subdirectory(remote)
+endif()
 
 # --- Examples and tests -------------------------------------------------------------------
 
@@ -372,6 +377,9 @@ if(UNIAPI_BUILD_EXAMPLES)
     add_subdirectory(examples/uniapi_logo)
     add_subdirectory(examples/uniapi_notify)
     add_subdirectory(examples/uniapi_tray)
+    if(UNIAPI_REMOTE)
+        add_subdirectory(examples/uniapi_remote)
+    endif()
     add_subdirectory(examples/uniapi_underlay)
 endif()
 

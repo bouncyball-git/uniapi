@@ -1,0 +1,88 @@
+<!doctype html>
+<!--
+  Copyright (C) 2027 bouncyball
+  Licensed under the Apache License, Version 2.0; see the LICENSE file at the project's root.
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>uniapi remote</title>
+<style>
+    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+    body { margin: 0 auto; padding: 24px 28px; display: grid; gap: 14px; max-width: 420px; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 24px; }
+    h2 { font-size: 18px; margin-top: 10px; }
+    [hidden] { display: none !important; }
+    section { display: grid; gap: 12px; }
+    label { display: flex; gap: 8px; align-items: center; }
+    input[type=range] { flex: 1; height: 44px; }
+    output { min-width: 4ch; text-align: right; }
+    button { font: inherit; padding: 6px 16px; justify-self: start; }
+    #code { font: 600 26px ui-monospace, monospace; letter-spacing: 2px; }
+    #qr svg { display: block; width: 190px; border-radius: 6px; }
+    .soft { color: GrayText; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>Volume</h1>
+<label><input type="range" id="volume" min="0" max="1" step="0.01" aria-label="Volume"> <output id="value"></output></label>
+
+<section id="remote" hidden>
+    <h2>Remote</h2>
+    <label><input type="checkbox" id="on"> Browsers on the local network may set the volume</label>
+    <p id="error" role="alert"></p>
+    <section id="how">
+        <div id="qr"></div>
+        <p>Scan it with a phone, or open <strong id="url"></strong> and enter</p>
+        <p id="code"></p>
+        <button id="new">New code</button>
+        <p id="browsers" class="soft"></p>
+    </section>
+</section>
+
+<script src="/uniapi/uniapi.js"></script>
+<script>
+// The page of examples/uniapi_remote (main.cpp), in the app's window and in browsers.
+const app = uniapi.connect({ page: 'volume' });
+const $ = (id) => document.getElementById(id);
+
+const show = (volume) => {
+    $('volume').value = volume;
+    $('value').textContent = `${Math.round(volume * 100)} %`;
+};
+$('volume').oninput = () => {
+    show($('volume').value);
+    app.native.setVolume($('volume').valueAsNumber);
+};
+app.on('volume', show);
+app.native.volume().then(show);
+
+if (!app.remote) {  // the window: a browser may not call these
+    const tell = ({ on, urls, code, qr, browsers }) => {
+        $('remote').hidden = false;
+        $('on').checked = on;
+        $('how').hidden = !on;
+        $('qr').innerHTML = qr;
+        $('url').textContent = urls[0] || 'this computer (it has no network now)';
+        $('code').textContent = code;
+        $('browsers').textContent = browsers.length ? `Connected: ${browsers.join(', ')}` : 'No browser is connected.';
+    };
+    app.on('remote', tell);
+    app.native.remote().then(tell);
+    $('on').onchange = async () => {
+        $('error').textContent = '';
+        try {
+            await app.call('remote.switch', $('on').checked);
+        } catch (err) {
+            $('on').checked = false;
+            $('error').textContent = err.message;
+        }
+    };
+    $('new').onclick = () => app.call('remote.newCode');
+}
+</script>
+</body>
+</html>

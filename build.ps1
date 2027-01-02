@@ -88,8 +88,8 @@ $ManifestName = 'uniapi-install-manifest.txt'
 # The programs this project builds, whose profiles clean-profiles removes, then old names:
 # uniapi_selftest and uniapi_api_test (now uniapi_test), uniapi_c_api_test (uniapi_test_c),
 # NativeZeroCopyApp (uniapi_stream) and logo (uniapi_logo).
-$Programs = 'hello', 'hello_c', 'uniapi_stream', 'uniapi_pagestream', 'uniapi_underlay', 'uniapi_notify', 'uniapi_tray', 'uniapi_logo', 'uniapi_test',
-            'uniapi_test_c', 'uniapi_windows_test', 'uniapi_lifecycle_test', 'uniapi_desktop_test', 'uniapi_placement_test', 'uniapi_tray_test', 'uniapi_strict_test', 'uniapi_modal_test', 'uniapi_drop_test',
+$Programs = 'hello', 'hello_c', 'uniapi_stream', 'uniapi_pagestream', 'uniapi_underlay', 'uniapi_notify', 'uniapi_tray', 'uniapi_remote', 'uniapi_logo', 'uniapi_test',
+            'uniapi_test_c', 'uniapi_windows_test', 'uniapi_lifecycle_test', 'uniapi_desktop_test', 'uniapi_placement_test', 'uniapi_tray_test', 'uniapi_remote_test', 'uniapi_strict_test', 'uniapi_modal_test', 'uniapi_drop_test',
             'uniapi_pagetopage_test', 'uniapi_permissions_test', 'uniapi_underlay_test', 'uniapi_latency', 'uniapi_checker', 'uniapi_checker_c',
             'uniapi_selftest', 'uniapi_api_test', 'uniapi_c_api_test',
             'NativeZeroCopyApp', 'logo'
