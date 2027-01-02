@@ -4,8 +4,9 @@
 
 // The remote test: uniapi::Remote's server asked over the network as a browser would and as it
 // shouldn't (the code, the cookie, where a connection comes from, what it may use), a page's
-// calls, binary data, streams, the limits, what is remembered, and the C API; on 127.0.0.1 only.
-// Exits with 0 when every check passes.
+// calls, binary data, streams, the limits, what is remembered, two phones and the app's window
+// following each other, and the C API; on 127.0.0.1, the phones on Linux over this computer's address
+// in the network (elsewhere a firewall would ask). Exits with 0 when every check passes.
 //
 //   uniapi_remote_test                 with cpp-httplib's client in place of a browser
 //   uniapi_remote_test --browser <program>  the page web/browser.html in that browser (Chrome,
@@ -92,6 +93,7 @@ struct Tested {
     std::vector<size_t> put;  // into the sink "pixels"
     std::vector<uniapi::Reply> never;
     std::function<void()> inside;  // what a page's call to "inside" does
+    double volume = 0.5;           // what the pages of CheckPhones share
 
     void Log(const std::string& line) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -144,9 +146,11 @@ struct Tested {
 
 // A browser as the test plays it: its cookie, and a page's connection.
 struct Client {
-    explicit Client(int port) : port(port), http("127.0.0.1", port) { http.set_read_timeout(10, 0); }
+    explicit Client(int port, const std::string& address = "127.0.0.1") : port(port), address(address), http(address, port) {
+        http.set_read_timeout(10, 0);
+    }
 
-    std::string Host() const { return "127.0.0.1:" + std::to_string(port); }
+    std::string Host() const { return address + ":" + std::to_string(port); }
     httplib::Headers Head(bool html = false) const {
         httplib::Headers headers;
         if (!cookie.empty()) headers.emplace("Cookie", "other=1; " + cookie);
@@ -241,6 +245,7 @@ struct Client {
     std::string Own(const std::string& path) const { return "/uniapi/remote/" + token + path; }
 
     int port;
+    std::string address;
     httplib::Client http;
     std::string cookie, token;
     std::unique_ptr<ws::WebSocketClient> socket;
@@ -477,6 +482,72 @@ void CheckEnds(Tested& t, Remote& remote) {
     }
     Client there(remote.port());
     Check("setPort()", remote.port() != port && nobody.Status("/uniapi/remote/here") == -1 && there.Status("/uniapi/remote/here") == 204);
+}
+
+// Two phones and the app's own window, as in examples/uniapi_remote: a volume set on one page is
+// heard by the others.
+void CheckPhones(Tested& t) {
+    RemoteOptions options;
+#ifndef __linux__
+    options.address = "127.0.0.1";  // a firewall would ask
+#endif
+    options.port = AnyPort();
+    options.allow = {"volume", "setVolume"};
+    std::unique_ptr<Remote> remote = t.Ui([&] { return std::make_unique<Remote>(t.app, options); });
+    t.Start(*remote);
+    const int port = remote->port();
+    // The address in the link and the QR code. A computer in no network has none, and one with a
+    // public address only doesn't answer there.
+    std::string address = "127.0.0.1", link;
+    const std::vector<std::string> urls = t.Ui([&] { return remote->urls(); });
+    if (!urls.empty()) {
+        address = urls[0].substr(7, urls[0].rfind(':') - 7);
+        link = t.Ui([&] { return remote->link(); });
+        const int there = Client(port, address).Status("/uniapi/remote/here");
+        if (there == 403) address = "127.0.0.1";
+        Check("phones: the app at " + urls[0], there == 204 || there == 403, std::to_string(there));
+        Check("phones: the link goes there", link.rfind(urls[0] + "/?code=", 0) == 0, link);
+        link = link.substr(urls[0].size());
+    }
+    if (link.empty()) link = "/?code=" + t.Ui([&] { return remote->code(); });
+
+    Client one(port, address), two(port, address);
+    for (Client* phone : {&one, &two}) {
+        auto in = phone->http.Get(link, phone->Head(true));
+        const std::string set = in ? in->get_header_value("Set-Cookie") : "";
+        phone->cookie = set.substr(0, set.find(';'));
+    }
+    if (!Check("phones: two come in by the link", one.Open() && two.Open())) return;
+    Check("phones: browsers() has their address", t.Ui([&] {
+        const auto browsers = remote->browsers();
+        return browsers.size() == 2 && browsers[0].address == address && browsers[1].address == address;
+    }));
+    const auto heard = [](Client& phone) {
+        const json event = phone.Next("event");
+        return event.value("name", "") == "volume" && event["data"].is_number() ? event["data"].get<double>() : -1;
+    };
+    const auto window = [&](double volume) {  // the app's own page has heard it
+        return WaitFor([&] {
+            auto value = std::make_shared<std::promise<double>>();
+            t.Ui([&] { t.app.call("heard", json::array(), [value](uniapi::Result r) { value->set_value(r.ok && r.value.is_number() ? r.value.get<double>() : -1); }); });
+            return value->get_future().get() == volume;
+        });
+    };
+    Check("phones: one sets the volume", one.Call("setVolume", {0.8}).value("ok", false));
+    Check("phones: the other hears it", heard(two) == 0.8);
+    Check("phones: and the app's window", window(0.8));
+    Check("phones: not the one that set it", one.Call("volume", json::array()).value("value", 0.0) == 0.8 && one.kept.empty());
+    Check("phones: and the other way", two.Call("setVolume", {0.3}).value("ok", false) && heard(one) == 0.3 && window(0.3));
+    Check("phones: none does what is the window's", !one.Call("secret", json::array()).value("ok", true));
+
+    // One is locked, and misses something.
+    one.socket.reset();
+    Check("phones: one is gone", WaitFor([&] { return t.Ui([&] { return remote->browsers().size() == 1; }); }));
+    Check("phones: the rest goes on", two.Call("setVolume", {0.6}).value("ok", false) && window(0.6));
+    Check("phones: back without the code, as it is now", one.Open() && one.Call("volume", json::array()).value("value", 0.0) == 0.6);
+
+    t.Ui([&] { remote.reset(); });
+    Check("phones: both hear the end", one.Read().empty() && two.Read().empty());
 }
 
 void CheckKept(Tested& t, const fs::path& config) {
@@ -743,6 +814,14 @@ int main(int argc, char** argv) {
             if (fn) fn();
         });
         app.expose("who", [&] { return std::string(app.sender() && app.sender()->remote() ? "remote" : "own"); });
+        app.expose("volume", [&] { return t.volume; });
+        app.expose("setVolume", [&](double value) {
+            t.volume = value;
+            if (app.sender() != &app) app.emit("volume", value);
+            for (Window* window : app.windows()) {
+                if (window != app.sender()) window->emit("volume", value);
+            }
+        });
         app.exposeHandler("never", [&](const json&, uniapi::Reply reply) { t.never.push_back(std::move(reply)); });
         app.on("loud", [&](const json&) { t.Log("loud"); });
         app.on("quiet", [&](const json&) { t.Log("quiet"); });
@@ -780,6 +859,7 @@ int main(int argc, char** argv) {
                         CheckServer(t, remote);
                         CheckPage(t, remote);
                         CheckEnds(t, remote);
+                        CheckPhones(t);
                         CheckKept(t, scratch);
                         CheckInside(t);
                         CheckC(t, &handle);

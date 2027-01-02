@@ -165,6 +165,9 @@ This builds the `uniapi` static library and, in `build/` (names without `.exe` o
   [Notifications](#notifications).
 - `uniapi_tray.exe`: an icon in the tray with a menu (`examples/uniapi_tray`); closing the
   window hides it; see [The tray](#the-tray-uniapi_tray-trayincludeuniapitrayhpp).
+- `uniapi_remote.exe`: the app's page in browsers on the network, a phone's for instance
+  (`examples/uniapi_remote`); see
+  [The remote](#the-remote-the-app-in-browsers-uniapi_remote-remoteincludeuniapiremotehpp).
 - `uniapi_underlay.exe`: a native layer under the page (`examples/uniapi_underlay`).
 - `uniapi_test.exe` and `uniapi_test_c.exe`: the tests; `uniapi_checker.exe` and
   `uniapi_checker_c.exe`: the checks by hand; `uniapi_latency.exe`: how long messages take
@@ -435,8 +438,9 @@ an unknown field, and the default letting them through), `uniapi_permissions_tes
 comes Back under another's name keeping its own rights), `uniapi_tray_test --exit` (icons in the real tray, their menus chosen through the platform
 where it can be driven, `remove()` and the App's end taking them away, the C API; it is skipped
 where the desktop has no tray), `uniapi_remote_test` (the remote's server as a browser would ask it and as
-it shouldn't, a page's calls, data and streams, the limits; `--browser <program>`: the page in
-Chrome or Firefox; `--serve`: in a browser of yours), `uniapi_updater_files_test` (no window: releases and
+it shouldn't, a page's calls, data and streams, the limits, two phones and the app's window following
+each other over the network's address; `--browser <program>`: the page in Chrome or Firefox;
+`--serve`: in a browser of yours, a phone's), `uniapi_updater_files_test` (no window: releases and
 archives to take or refuse, and the swap with the process ended before every change it makes) and
 `uniapi_updater_test` (real apps that update themselves from a server on this machine, also
 to a version that doesn't come up; ctest gives it its arguments; passed on Linux, Windows and
@@ -846,7 +850,7 @@ std::string code = remote.code();            // and type "ABCD-2345"
   over a WebSocket and plain requests, without shared memory. `app.remote` is true there, and
   `navigate()`, `close()` and a reload work. When the app goes, pending calls are rejected and a
   cover says so until it answers again; a page that wants to say it itself prevents the window's
-  event `uniapi-lost`.
+  event `uniapi-lost`, and loads itself again once `fetch('/uniapi/remote/here')` succeeds.
 - **A browser's page is a `Window`** with `remote()` true, for as long as it is open:
   `app.windows()` lists it, `app.sender()` names it in a handler, `emit`, `call` and its own
   `expose` reach it. Setting its title or size does nothing. In a stream it holds nothing up: it

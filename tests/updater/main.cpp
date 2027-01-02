@@ -248,6 +248,7 @@ int App(const std::string& ownVersion) {
                 Log("cancelled");
                 app.post([&] {
                     Log(std::string("then ") + (updater->available() && !updater->ready() ? "still available" : "gone"));
+                    seen = 0;  // the next download counts anew
                     updater->download();
                 });
             }

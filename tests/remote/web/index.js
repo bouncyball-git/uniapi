@@ -5,8 +5,9 @@
 // The app's own page: receives the stream browsers receive too, and counts its frames.
 (() => {
     const app = uniapi.connect({ page: 'own' });
-    let frames = 0;
+    let frames = 0, volume = -1;
     app.stream('meter', () => { frames++; });
-    app.expose({ frames: () => frames, remote: () => app.remote });
+    app.on('volume', (value) => { volume = value; });
+    app.expose({ frames: () => frames, heard: () => volume, remote: () => app.remote });
     app.on('line', (line) => { document.querySelector('#log').append(line + '\n'); });
 })();
